@@ -534,9 +534,7 @@ pub fn run(
     app.render();
     app.update_tray_tooltip();
     app.poll();
-    if let Some(startup) = startup {
-        startup.ready();
-    }
+    crate::update_install::cleanup(startup);
 
     let mut window = MaybeUninit::<RNativeWindow>::uninit();
     let hwnd = if unsafe { Rwindow_get_native_handle(root, window.as_mut_ptr()) } != 0 {
