@@ -1,0 +1,20 @@
+/.build/
+/target/
+/dist/
+/release/
+__pycache__/
+
+# Local Python prototype
+/browser.py
+/codex_session.py
+/config.py
+/gptswap.py
+/usage.py
+/GPTSwap.cmd
+
+# Account exports and local credentials
+*.csv
+*.gptsbackup
+accounts*.dat
+.env
+.env.*

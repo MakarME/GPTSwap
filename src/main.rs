@@ -1,0 +1,96 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod crypto;
+mod mcp;
+mod mcp_pipe;
+mod model;
+mod native;
+mod session;
+mod store;
+mod task_resume;
+mod ui;
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let stdio = args == ["--mcp"] || (args.is_empty() && mcp::has_stdio_transport());
+    let outcome = if stdio { mcp::run() } else { run(&args) };
+    if let Err(error) = outcome {
+        if !stdio && (args.is_empty() || args.as_slice() == ["--startup"]) {
+            ui::native_error(&error.to_string());
+        } else {
+            eprintln!("{error}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run(args: &[String]) -> std::io::Result<()> {
+    let at_startup = args == ["--startup"];
+    let mcp_host = args == ["--mcp-host"];
+    match args.first().map(String::as_str) {
+        Some("--mcp-host") if mcp_host => {}
+        Some("--check-active-tasks") => {
+            println!(
+                "Active local Codex Desktop tasks: {}",
+                task_resume::active()?.len()
+            );
+            return Ok(());
+        }
+        Some("--check-desktop") => {
+            let (processes, windows) = native::desktop_inventory()?;
+            println!("Desktop processes: {processes}; associated windows: {windows}");
+            return Ok(());
+        }
+        Some("--check-vault") => {
+            let (accounts, recovered) = store::load(&store::directory()?)?;
+            println!("Accounts: {}; recovered: {recovered}", accounts.len());
+            return Ok(());
+        }
+        Some("--check-active") => {
+            let (accounts, _) = store::load(&store::directory()?)?;
+            let keys: Vec<_> = accounts.iter().map(model::Account::key).collect();
+            let (active, data) = session::active_limits(&keys)?;
+            println!("Active: {}; limits: {}", active.is_some(), data.is_some());
+            if active.is_some() && data.is_none() {
+                return Err(std::io::Error::other(
+                    "No quota snapshot for the registered accounts.",
+                ));
+            }
+            return Ok(());
+        }
+        Some("--check-background") => {
+            let (accounts, _) = store::load(&store::directory()?)?;
+            let keys: Vec<_> = accounts.iter().map(model::Account::key).collect();
+            let (before, _) = session::active_limits(&[])?;
+            let account = accounts
+                .iter()
+                .find(|a| Some(a.key()) == before)
+                .or_else(|| accounts.first())
+                .ok_or_else(|| std::io::Error::other("No accounts."))?;
+            let result = session::inactive_limits(account, &session::Cancellation::default());
+            let (after, _) = session::active_limits(&keys)?;
+            if before != after {
+                return Err(std::io::Error::other("Desktop identity changed."));
+            }
+            let usage = result?;
+            println!(
+                "5-hour: {}; weekly: {}; Desktop identity preserved.",
+                usage.five_hour.is_some(),
+                usage.weekly.is_some()
+            );
+            return Ok(());
+        }
+        Some("--startup") if at_startup => {}
+        Some(_) => return Err(std::io::Error::other("Неизвестный параметр запуска.")),
+        None => {}
+    }
+    let Some(_instance) = native::single_instance()? else {
+        if at_startup || mcp_host {
+            return Ok(());
+        }
+        return Err(std::io::Error::other("GPTSwap уже открыт."));
+    };
+    let directory = store::directory()?;
+    let (accounts, restored) = store::load(&directory)?;
+    ui::run(directory, accounts, restored, at_startup, mcp_host)
+}

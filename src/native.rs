@@ -1,0 +1,658 @@
+use crate::store::wide;
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Storage::Packaging::Appx::GetPackageFamilyName,
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+        Pipes::CreatePipe,
+        RemoteDesktop::ProcessIdToSessionId,
+        Threading::*,
+    },
+    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+};
+use windows_sys::{
+    Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    },
+    core::w,
+};
+
+const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_NAME: *const u16 = w!("GPTSwap");
+
+pub fn starts_with_windows() -> io::Result<bool> {
+    let mut size = 0;
+    match unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_NAME,
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            &mut size,
+        )
+    } {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+pub fn set_start_with_windows(enabled: bool) -> io::Result<()> {
+    let mut command = OsString::new();
+    if enabled {
+        command.push("\"");
+        command.push(std::env::current_exe()?);
+        command.push("\" --startup");
+    }
+    let command = wide(&command);
+    if enabled && command.len() > 260 {
+        return Err(io::Error::other(
+            "Слишком длинный путь к GPTSwap для автозапуска.",
+        ));
+    }
+    let mut key: HKEY = null_mut();
+    let opened = unsafe {
+        if enabled {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null(),
+                &mut key,
+                null_mut(),
+            )
+        } else {
+            RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut key)
+        }
+    };
+    if !enabled && opened == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if opened != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(opened as i32));
+    }
+    let result = unsafe {
+        let result = if enabled {
+            RegSetValueExW(
+                key,
+                RUN_NAME,
+                0,
+                REG_SZ,
+                command.as_ptr().cast(),
+                std::mem::size_of_val(command.as_slice()) as u32,
+            )
+        } else {
+            RegDeleteValueW(key, RUN_NAME)
+        };
+        RegCloseKey(key);
+        result
+    };
+    match result {
+        ERROR_SUCCESS => Ok(()),
+        ERROR_FILE_NOT_FOUND if !enabled => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+fn owned(handle: HANDLE) -> OwnedHandle {
+    unsafe { OwnedHandle::from_raw_handle(handle) }
+}
+fn ok(value: i32) -> io::Result<()> {
+    if value != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn single_instance() -> io::Result<Option<OwnedHandle>> {
+    let handle = unsafe { CreateMutexW(null(), 0, wide(OsStr::new(r"Local\GPTSwap")).as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    Ok((!already).then_some(owned(handle)))
+}
+
+fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let mut read = null_mut();
+    let mut write = null_mut();
+    ok(unsafe { CreatePipe(&mut read, &mut write, null(), 0) })?;
+    Ok((owned(read), owned(write)))
+}
+
+struct Attributes(Vec<usize>);
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast());
+        }
+    }
+}
+
+pub struct EdgeProcess {
+    process: OwnedHandle,
+    pub pid: u32,
+}
+
+impl EdgeProcess {
+    pub fn start(exe: &Path, cache: &Path) -> io::Result<(Self, File, File)> {
+        let (edge_read, client_write) = pipe()?;
+        let (client_read, edge_write) = pipe()?;
+        let handles = [edge_read.as_raw_handle(), edge_write.as_raw_handle()];
+        for handle in handles {
+            ok(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+        }
+
+        let mut size = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut memory = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        ok(unsafe {
+            InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), 1, 0, &mut size)
+        })?;
+        let mut attributes = Attributes(memory);
+        let list = attributes.0.as_mut_ptr().cast();
+        ok(unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast(),
+                std::mem::size_of_val(&handles),
+                null_mut(),
+                null_mut(),
+            )
+        })?;
+        let mut startup = STARTUPINFOEXW {
+            lpAttributeList: list,
+            ..Default::default()
+        };
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+        startup.StartupInfo.wShowWindow = SW_SHOWMINNOACTIVE as u16;
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut line = OsString::from("\"");
+        line.push(exe);
+        line.push("\" \"--user-data-dir=");
+        line.push(cache);
+        line.push("\" --no-first-run --lang=en-US --accept-lang=en-US,en --no-default-browser-check --disable-background-mode --remote-debugging-pipe");
+        line.push(format!(
+            " --remote-debugging-io-pipes={},{} --start-minimized about:blank",
+            handles[0] as usize, handles[1] as usize
+        ));
+        ok(unsafe {
+            CreateProcessW(
+                wide(exe.as_os_str()).as_ptr(),
+                wide(&line).as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                null(),
+                &startup.StartupInfo,
+                &mut pi,
+            )
+        })?;
+        drop(owned(pi.hThread));
+        Ok((
+            Self {
+                process: owned(pi.hProcess),
+                pid: pi.dwProcessId,
+            },
+            client_read.into(),
+            client_write.into(),
+        ))
+    }
+
+    pub fn close(&self) {
+        let handle = self.process.as_raw_handle();
+        unsafe {
+            if WaitForSingleObject(handle, 5000) != WAIT_OBJECT_0 {
+                TerminateProcess(handle, 1);
+                WaitForSingleObject(handle, 2000);
+            }
+        }
+    }
+}
+
+fn windows() -> Vec<(HWND, u32)> {
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+        let windows = unsafe { &mut *(data as *mut Vec<(HWND, u32)>) };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        windows.push((hwnd, pid));
+        1
+    }
+    let mut entries = Vec::new();
+    unsafe {
+        EnumWindows(Some(collect), &mut entries as *mut _ as LPARAM);
+    }
+    entries
+}
+
+pub fn edge_visibility(pid: u32, visible: bool) -> bool {
+    for (window, owner) in windows() {
+        if owner != pid {
+            continue;
+        }
+        if !browser_window(window) {
+            continue;
+        }
+        unsafe {
+            ShowWindowAsync(window, if visible { SW_RESTORE } else { SW_HIDE });
+            if visible {
+                SetForegroundWindow(window);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn browser_window(window: HWND) -> bool {
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    class.get(..len as usize).is_some_and(|units| {
+        units
+            .iter()
+            .copied()
+            .eq("Chrome_WidgetWin_1".encode_utf16())
+    })
+}
+
+pub fn edge_path() -> io::Result<PathBuf> {
+    ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|root| PathBuf::from(root).join("Microsoft/Edge/Application/msedge.exe"))
+        .find(|file| file.is_file())
+        .ok_or_else(|| io::Error::other("Microsoft Edge не найден."))
+}
+
+pub fn codex_path() -> io::Result<PathBuf> {
+    let installed = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .and_then(|root| std::fs::read_dir(root.join("OpenAI/Codex/bin")).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|dir| dir.path().join("codex.exe"))
+        .filter(|path| path.is_file())
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    installed
+        .or_else(|| {
+            std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+                .map(|dir| dir.join("codex.exe"))
+                .find(|path| path.is_file())
+        })
+        .ok_or_else(|| io::Error::other("Не найден Codex CLI."))
+}
+
+struct ProcessEntry {
+    pid: u32,
+    parent: u32,
+    name: String,
+}
+
+fn process_entries() -> io::Result<Vec<ProcessEntry>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = owned(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    ok(unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) })?;
+    let mut entries = Vec::new();
+    loop {
+        entries.push(ProcessEntry {
+            pid: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
+            name: String::from_utf16_lossy(
+                &entry.szExeFile[..entry
+                    .szExeFile
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(entry.szExeFile.len())],
+            )
+            .to_ascii_lowercase(),
+        });
+        if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } == 0 {
+            return if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
+                Ok(entries)
+            } else {
+                Err(io::Error::last_os_error())
+            };
+        }
+    }
+}
+
+fn process_image(handle: HANDLE) -> io::Result<String> {
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    ok(unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) })?;
+    Ok(String::from_utf16_lossy(&path[..len as usize]).to_ascii_lowercase())
+}
+
+fn desktop_package(handle: HANDLE) -> bool {
+    let mut family = [0u16; 96];
+    let mut len = family.len() as u32;
+    if unsafe { GetPackageFamilyName(handle, &mut len, family.as_mut_ptr()) } == ERROR_SUCCESS {
+        return String::from_utf16_lossy(&family[..len.saturating_sub(1) as usize])
+            .eq_ignore_ascii_case("OpenAI.Codex_2p2nqsd0c76g0");
+    }
+    false
+}
+
+struct DesktopProcess {
+    pid: u32,
+    handle: OwnedHandle,
+    packaged: bool,
+}
+
+fn desktop_processes() -> io::Result<Vec<DesktopProcess>> {
+    let mut session = 0;
+    ok(unsafe { ProcessIdToSessionId(std::process::id(), &mut session) })?;
+    let candidates = process_entries()?;
+    let mut result = Vec::new();
+    let mut codex = Vec::new();
+    for entry in candidates
+        .iter()
+        .filter(|entry| matches!(entry.name.as_str(), "chatgpt.exe" | "codex.exe"))
+    {
+        let mut candidate_session = 0;
+        if unsafe { ProcessIdToSessionId(entry.pid, &mut candidate_session) } == 0
+            || candidate_session != session
+        {
+            continue;
+        }
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                entry.pid,
+            )
+        };
+        if handle.is_null() {
+            if entry.name == "chatgpt.exe" && unsafe { GetLastError() } != ERROR_INVALID_PARAMETER {
+                return Err(io::Error::other(
+                    "Windows не дал проверить запущенный ChatGPT Desktop.",
+                ));
+            }
+            continue;
+        }
+        let handle = owned(handle);
+        let image = process_image(handle.as_raw_handle());
+        let packaged = desktop_package(handle.as_raw_handle())
+            || image.as_ref().is_ok_and(|path| {
+                path.split('\\').any(|part| {
+                    part.starts_with("openai.codex_") && part.ends_with("_2p2nqsd0c76g0")
+                })
+            });
+        let process = DesktopProcess {
+            pid: entry.pid,
+            handle,
+            packaged,
+        };
+        if packaged {
+            result.push(process);
+        } else if entry.name == "chatgpt.exe"
+            && image.is_err()
+            && unsafe { WaitForSingleObject(process.handle.as_raw_handle(), 0) } == WAIT_TIMEOUT
+        {
+            return Err(io::Error::other(
+                "Windows не дал определить экземпляр ChatGPT Desktop.",
+            ));
+        } else if entry.name == "codex.exe"
+            && image.is_ok_and(|path| path.contains("\\openai\\codex\\bin\\"))
+        {
+            codex.push((entry.parent, process));
+        }
+    }
+    // The app server may run outside WindowsApps. Follow the process tree to distinguish
+    // the Desktop-owned server from standalone Codex CLI and GPTSwap's own requests.
+    let parents: std::collections::HashMap<_, _> = candidates
+        .iter()
+        .map(|entry| (entry.pid, entry.parent))
+        .collect();
+    let leaders: std::collections::HashSet<_> = result.iter().map(|process| process.pid).collect();
+    for (parent, process) in codex {
+        let mut cursor = parent;
+        for _ in 0..64 {
+            if leaders.contains(&cursor) {
+                result.push(process);
+                break;
+            }
+            let Some(&next) = parents.get(&cursor) else {
+                break;
+            };
+            if next == cursor {
+                break;
+            }
+            cursor = next;
+        }
+    }
+    Ok(result)
+}
+
+pub fn desktop_inventory() -> io::Result<(usize, usize)> {
+    let processes = desktop_processes()?;
+    let count = windows()
+        .iter()
+        .filter(|(window, pid)| {
+            browser_window(*window)
+                && unsafe { GetWindow(*window, GW_OWNER) }.is_null()
+                && processes.iter().any(|p| p.packaged && p.pid == *pid)
+        })
+        .count();
+    Ok((processes.len(), count))
+}
+
+fn terminate_verified_process(process: &DesktopProcess) -> io::Result<()> {
+    let verified = process.handle.as_raw_handle();
+    if unsafe { WaitForSingleObject(verified, 0) } == WAIT_OBJECT_0 {
+        return Ok(());
+    }
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, process.pid) };
+    let result = if handle.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        let handle = owned(handle);
+        // Never terminate a different process if Windows has reused the PID.
+        if unsafe { CompareObjectHandles(verified, handle.as_raw_handle()) } == 0 {
+            Err(io::Error::other("Идентификатор процесса изменился."))
+        } else {
+            ok(unsafe { TerminateProcess(handle.as_raw_handle(), 1) })
+        }
+    };
+    if result.is_err() && unsafe { WaitForSingleObject(verified, 0) } == WAIT_OBJECT_0 {
+        return Ok(());
+    }
+    result
+}
+
+fn terminate_desktop() -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut processes: Vec<DesktopProcess> = Vec::new();
+    let mut quiet_since = None;
+    loop {
+        processes.retain(|process|
+            unsafe { WaitForSingleObject(process.handle.as_raw_handle(), 0) } != WAIT_OBJECT_0);
+        let current = desktop_processes()?;
+        if current.is_empty() && processes.is_empty() {
+            if quiet_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(500)
+            {
+                return Ok(());
+            }
+        } else {
+            quiet_since = None;
+            for process in current {
+                if processes.iter().any(|p| {
+                    p.pid == process.pid
+                        && unsafe {
+                            CompareObjectHandles(
+                                p.handle.as_raw_handle(),
+                                process.handle.as_raw_handle(),
+                            )
+                        } != 0
+                }) {
+                    continue;
+                }
+                terminate_verified_process(&process).map_err(|error| {
+                    io::Error::other(format!(
+                        "Не удалось завершить процесс ChatGPT Desktop (PID {}). {error}",
+                        process.pid
+                    ))
+                })?;
+                processes.push(process);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "Windows не подтвердил завершение предыдущего ChatGPT Desktop.",
+            ));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn reopen_desktop(chat: &str, after_stop: impl FnOnce() -> Option<String>) -> io::Result<()> {
+    let exe = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Microsoft/WindowsApps/chatgpt-desktop.exe"));
+    let default_target = || {
+        exe.as_deref()
+            .filter(|p| p.is_file())
+            .map(Path::as_os_str)
+            .ok_or_else(|| io::Error::other("Не найден ярлык ChatGPT Desktop."))
+    };
+    let target = if chat.is_empty() {
+        default_target()?
+    } else {
+        OsStr::new(chat)
+    };
+    terminate_desktop()?;
+    let preferred = after_stop();
+    if !preferred
+        .as_deref()
+        .is_some_and(|url| open_chat(url).is_ok())
+    {
+        open_target(target)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if desktop_processes()?.iter().any(|p| p.packaged) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "Windows принял запуск, но ChatGPT Desktop пока не появился.",
+            ));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn open_chat(chat: &str) -> io::Result<()> {
+    open_target(OsStr::new(chat))
+}
+
+fn open_target(target: &OsStr) -> io::Result<()> {
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            wide(target).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(io::Error::other("Не удалось открыть ChatGPT Desktop."));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+
+    #[test]
+    fn forcibly_terminates_and_waits_for_verified_process() {
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, child.id()) };
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Could not open the test process: {error}");
+        }
+        let mut process = DesktopProcess {
+            pid: child.id(),
+            handle: owned(handle),
+            packaged: false,
+        };
+        process.pid = std::process::id();
+        let mismatch = terminate_verified_process(&process);
+        process.pid = child.id();
+        let stopped = terminate_verified_process(&process);
+        let state = unsafe { WaitForSingleObject(process.handle.as_raw_handle(), 5000) };
+        if state != WAIT_OBJECT_0 {
+            let _ = child.kill();
+        }
+        let result = child.wait().unwrap();
+        assert!(mismatch.is_err());
+        assert!(stopped.is_ok());
+        assert_eq!(state, WAIT_OBJECT_0);
+        assert_eq!(result.code(), Some(1));
+        assert!(terminate_verified_process(&process).is_ok());
+    }
+}

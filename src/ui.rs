@@ -1,0 +1,2008 @@
+use crate::{
+    crypto,
+    mcp::{self, Lease, LeaseState, Tool},
+    mcp_pipe,
+    model::{self, Account, Usage},
+    native,
+    session::{self, Cancellation},
+    store::{self, Preferences},
+    task_resume,
+};
+use raven::*;
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    cmp::Reverse,
+    collections::HashMap,
+    ffi::{CStr, CString, OsStr, c_char, c_void},
+    io,
+    mem::MaybeUninit,
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{IsIconic, MB_ICONERROR, MB_OK, MessageBoxW},
+};
+
+#[path = "ui_mcp.rs"]
+mod automation;
+
+const MAIN_XML: &str = include_str!("window.xml");
+const LIQUID_INTERVAL: f64 = 1.0 / 30.0;
+const ACCOUNT_NOTICE_TAG: &str = "account:";
+type Expired = [Option<u64>; 2];
+struct CellRow {
+    values: [CString; 5],
+    active: bool,
+}
+type TableRows = RefCell<Vec<CellRow>>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    Accounts,
+    Editor,
+    Settings,
+}
+
+enum Action {
+    Accounts,
+    Settings,
+    TraySetting,
+    StartupSetting,
+    SwapWarningSetting,
+    ReopenChatsSetting,
+    WaitSetting,
+    BalanceSetting,
+    McpSetting,
+    Close,
+    ShowWindow,
+    ShowAccount(String),
+    Exit,
+    Add,
+    Edit,
+    Save,
+    Import,
+    Export,
+    Restore,
+    Sort(SortColumn, bool),
+    Switch,
+    AutoSwitch,
+    ForceSwitch,
+    ReleaseMcpLease,
+    Ping(bool),
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+enum SortColumn {
+    Account,
+    FiveHour,
+    Weekly,
+    Resets,
+    Checked,
+}
+
+impl SortColumn {
+    fn from_index(column: i32) -> Option<Self> {
+        [
+            Self::Account,
+            Self::FiveHour,
+            Self::Weekly,
+            Self::Resets,
+            Self::Checked,
+        ]
+        .get(column as usize)
+        .copied()
+    }
+}
+
+fn optional_sort_key(value: Option<u64>, descending: bool) -> (bool, u64) {
+    value.map_or((true, 0), |value| {
+        (false, if descending { u64::MAX - value } else { value })
+    })
+}
+
+enum Request {
+    Switch { key: String, force: bool },
+    AutoSwitch { force: bool },
+    Ping(Vec<String>),
+}
+
+impl Request {
+    fn waits_for_tasks(&self) -> bool {
+        matches!(
+            self,
+            Self::Switch { force: false, .. } | Self::AutoSwitch { force: false }
+        )
+    }
+
+    fn force(&mut self) {
+        if let Self::Switch { force, .. } | Self::AutoSwitch { force } = self {
+            *force = true;
+        }
+    }
+}
+
+enum Event {
+    Action(Action),
+    Progress(String),
+    Snapshot(String, Usage),
+    Active(io::Result<(Option<String>, Option<Usage>)>),
+    Inactive(String, Expired, io::Result<Usage>),
+    Switched(String, io::Result<session::SwitchOutcome>),
+    PingResult(String, io::Result<Usage>),
+    PingFinished(String),
+    Mcp(Value, mpsc::SyncSender<Value>, Instant),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Background,
+    Switch,
+    Ping,
+}
+
+struct Running {
+    cancel: Arc<Cancellation>,
+    handle: JoinHandle<()>,
+    kind: Job,
+}
+
+struct Recheck {
+    expired: Expired,
+    next: Instant,
+    note: &'static str,
+}
+
+struct App {
+    root: Rid,
+    table: Rid,
+    dir: PathBuf,
+    accounts: Vec<Account>,
+    active: Option<String>,
+    selection: Option<String>,
+    order: Vec<String>,
+    cells: Box<TableRows>,
+    sort: SortColumn,
+    descending: bool,
+    pane: Pane,
+    editing: Option<String>,
+    next_active: Instant,
+    active_checked: bool,
+    clock: u64,
+    retries: HashMap<String, Recheck>,
+    job: Option<Running>,
+    queued: Option<Request>,
+    retry_switch_at: Instant,
+    tx: mpsc::Sender<Event>,
+    callback_tx: Box<mpsc::Sender<Event>>,
+    prefs: Preferences,
+    tray: Rid,
+    tray_tooltip: String,
+    tray_hidden: bool,
+    lease: Option<Lease>,
+    refresh_finished_at: Option<u64>,
+}
+
+fn c(s: &str) -> CString {
+    CString::new(s.replace('\0', "�")).expect("no interior NUL")
+}
+
+fn text(pointer: *const c_char) -> String {
+    if pointer.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+pub fn native_error(error: &str) {
+    let error = store::wide(OsStr::new(error));
+    let title = store::wide(OsStr::new("GPTSwap"));
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            error.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn tint(role: RColorRole, rgb: u32) {
+    let [_, red, green, blue] = rgb.to_be_bytes();
+    unsafe {
+        Rtheme_set_color(
+            role,
+            f32::from(red) / 255.0,
+            f32::from(green) / 255.0,
+            f32::from(blue) / 255.0,
+            1.0,
+        );
+    }
+}
+
+const ICON_SIDE: i32 = 48;
+const ICON_RGBA: &[u8; (ICON_SIDE * ICON_SIDE * 4) as usize] =
+    include_bytes!("../assets/terminal.rgba");
+
+pub fn run(
+    dir: PathBuf,
+    accounts: Vec<Account>,
+    restored: bool,
+    at_startup: bool,
+    mcp_host: bool,
+) -> io::Result<()> {
+    let (prefs, prefs_error) = match store::load_preferences(&dir) {
+        Ok(prefs) => (prefs, None),
+        Err(error) => (Preferences::default(), Some(error.to_string())),
+    };
+    let title = c("GPTSwap");
+    let settings = RInitDesc {
+        backend: R_BACKEND_DEFAULT,
+        app_name: title.as_ptr(),
+        worker_threads: -1,
+        disable_render_thread: 1,
+        disable_vsync: 0,
+        enable_validation: 0,
+        headless: 0,
+        ui_scale: 1.0,
+    };
+    if unsafe {
+        Rset_allocator(Rallocator_get_system());
+        Rinit_ex(&settings)
+    } == 0
+    {
+        return Err(io::Error::other(
+            "Raven не запустил Vulkan. Проверьте драйвер видеокарты.",
+        ));
+    }
+    unsafe {
+        Rtheme_apply(R_THEME_DARK);
+    }
+    for (role, rgb) in [
+        (R_COLOR_WINDOW, 0x121413),
+        (R_COLOR_PANEL, 0x1d1e1e),
+        (R_COLOR_BORDER, 0x353936),
+        (R_COLOR_TEXT, 0xe9ede9),
+        (R_COLOR_TEXT_DISABLED, 0x818a84),
+        (R_COLOR_TEXT_PLACEHOLDER, 0x9ea7a0),
+        (R_COLOR_CONTROL, 0x252826),
+        (R_COLOR_CONTROL_HOVERED, 0x303631),
+        (R_COLOR_CONTROL_PRESSED, 0x37483b),
+        (R_COLOR_CONTROL_BORDER, 0x373d38),
+        (R_COLOR_INPUT, 0x181b19),
+        (R_COLOR_HEADER, 0x222624),
+        (R_COLOR_ACCENT, 0x2e8b57),
+        (R_COLOR_ACCENT_HOVERED, 0x3ba06a),
+        (R_COLOR_ACCENT_PRESSED, 0x267448),
+        (R_COLOR_ACCENT_TEXT, 0xffffff),
+        (R_COLOR_FOCUS, 0x61bf83),
+        (R_COLOR_SELECTION, 0x234731),
+        (R_COLOR_ROW_HOVERED, 0x263029),
+        (R_COLOR_SEPARATOR, 0x393e3a),
+    ] {
+        tint(role, rgb);
+    }
+    unsafe {
+        Rtheme_set_metric(R_METRIC_CORNER_RADIUS, 7.0);
+        Rtheme_set_metric(R_METRIC_ROW_HEIGHT, 34.0);
+        Rtheme_set_metric(R_METRIC_FONT_SIZE, 14.0);
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            let font_path = PathBuf::from(windir).join("Fonts/segoeui.ttf");
+            let font = Rfont_create_from_file(c(&font_path.to_string_lossy()).as_ptr());
+            if font != 0 {
+                Rtheme_set_font(font);
+            }
+        }
+    }
+    let start_hidden = mcp_host || (at_startup && prefs.minimize_to_tray);
+    let hidden_xml;
+    let xml = if start_hidden {
+        hidden_xml = MAIN_XML.replacen("<Window ", "<Window Hidden=\"true\" ", 1);
+        &hidden_xml
+    } else {
+        MAIN_XML
+    };
+    let root = unsafe { Rwindow_create_from_xml(xml.as_ptr().cast(), xml.len()) };
+    if root == 0 {
+        unsafe {
+            Rshutdown();
+        }
+        return Err(io::Error::other("Raven не смог построить главное окно."));
+    }
+    let table = widget_find(root, "table");
+    if table == 0 {
+        unsafe {
+            Rshutdown();
+        }
+        return Err(io::Error::other("Не найдена таблица аккаунтов."));
+    }
+    let (tx, rx) = mpsc::channel();
+    for (name, factory) in [
+        ("accounts", (|| Action::Accounts) as fn() -> Action),
+        ("settings", || Action::Settings),
+        ("tray-setting", || Action::TraySetting),
+        ("startup-setting", || Action::StartupSetting),
+        ("swap-warning-setting", || Action::SwapWarningSetting),
+        ("reopen-chats", || Action::ReopenChatsSetting),
+        ("wait-for-tasks", || Action::WaitSetting),
+        ("balance-limits", || Action::BalanceSetting),
+        ("mcp-setting", || Action::McpSetting),
+        ("show-window", || Action::ShowWindow),
+        ("auto-switch", || Action::AutoSwitch),
+        ("force-switch", || Action::ForceSwitch),
+        ("release-mcp-lease", || Action::ReleaseMcpLease),
+        ("exit-app", || Action::Exit),
+        ("add", || Action::Add),
+        ("edit", || Action::Edit),
+        ("save", || Action::Save),
+        ("import", || Action::Import),
+        ("export", || Action::Export),
+        ("restore", || Action::Restore),
+        ("switch", || Action::Switch),
+        ("ping", || Action::Ping(false)),
+        ("ping-all", || Action::Ping(true)),
+        ("cancel", || Action::Cancel),
+    ] {
+        let tx = tx.clone();
+        action_bind(name, move |_, _| {
+            let _ = tx.send(Event::Action(factory()));
+        });
+    }
+    unsafe extern "C" fn activate(_: Rid, _: i32, user_data: *mut c_void) {
+        let tx = unsafe { &*(user_data.cast::<mpsc::Sender<Event>>()) };
+        let _ = tx.send(Event::Action(Action::Switch));
+    }
+    unsafe extern "C" fn close_window(_: Rid, data: *mut c_void) -> i32 {
+        let tx = unsafe { &*data.cast::<mpsc::Sender<Event>>() };
+        post(tx, Event::Action(Action::Close));
+        0
+    }
+    unsafe extern "C" fn header_sort(_: Rid, column: i32, descending: i32, user_data: *mut c_void) {
+        let tx = unsafe { &*(user_data.cast::<mpsc::Sender<Event>>()) };
+        if let Some(column) = SortColumn::from_index(column) {
+            let _ = tx.send(Event::Action(Action::Sort(column, descending != 0)));
+        }
+    }
+    let mut activate_tx = Box::new(tx.clone());
+    unsafe {
+        let events = (&mut *activate_tx as *mut mpsc::Sender<Event>).cast();
+        Rwindow_set_close_callback(root, Some(close_window), events);
+        Rnotification_set_bring_to_front(0);
+        Rnotification_set_callback(Some(notification_clicked), events);
+        Rtable_set_activated_callback(table, Some(activate), events);
+        Rtable_set_sort_callback(table, Some(header_sort), events);
+        for (index, (name, width)) in [
+            ("Аккаунт", 267.),
+            ("5 часов", 135.),
+            ("Неделя", 135.),
+            ("Сбросы", 78.),
+            ("Проверено", 119.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Rtable_add_column(table, c(name).as_ptr(), width);
+            if index != 0 {
+                Rtable_set_column_align(table, index as i32, 0.5);
+            }
+        }
+        Rtable_set_column_fill(table, 0, 1.0);
+    }
+    let mut app = App {
+        root,
+        table,
+        dir,
+        accounts,
+        active: None,
+        selection: None,
+        order: Vec::new(),
+        cells: Box::default(),
+        sort: SortColumn::FiveHour,
+        descending: true,
+        pane: Pane::Accounts,
+        editing: None,
+        next_active: Instant::now(),
+        active_checked: false,
+        clock: 0,
+        retries: HashMap::new(),
+        job: None,
+        queued: None,
+        retry_switch_at: Instant::now(),
+        tx,
+        callback_tx: activate_tx,
+        prefs,
+        tray: 0,
+        tray_tooltip: String::new(),
+        tray_hidden: false,
+        lease: None,
+        refresh_finished_at: None,
+    };
+    unsafe {
+        Rtable_set_virtual_rows(table, 0, Some(cell_text), app.cells_pointer());
+        Rtable_set_cell_color_callback(table, Some(cell_color), app.cells_pointer());
+        Rtable_sort(table, app.sort as i32, 1);
+    }
+    app.pane(Pane::Accounts);
+    unsafe {
+        Rwindow_set_icon(root, ICON_RGBA.as_ptr(), ICON_SIDE, ICON_SIDE);
+    }
+    app.init_settings(prefs_error);
+    match app.create_tray() {
+        Ok(()) => app.tray_hidden = start_hidden,
+        Err(error) => {
+            app.set_checked("minimizeToTray", false);
+            app.enabled("minimizeToTray", false);
+            app.label("settingsStatus", &error.to_string());
+            if start_hidden {
+                app.show_window();
+            }
+        }
+    }
+    app.status(if restored {
+        "Аккаунты загружены из предыдущей локальной копии."
+    } else if app.accounts.is_empty() {
+        "Добавьте аккаунт или импортируйте CSV."
+    } else {
+        "Выберите аккаунт."
+    });
+    let broker = mcp_pipe::Endpoint::current().and_then(|endpoint| {
+        let tx = app.tx.clone();
+        mcp_pipe::Listener::start(&endpoint, move |request| {
+            let (reply, rx) = mpsc::sync_channel(1);
+            let timeout = Duration::from_secs(3);
+            post(&tx, Event::Mcp(request, reply, Instant::now() + timeout));
+            rx.recv_timeout(timeout).unwrap_or_else(|_| {
+                mcp::failure("host_busy", "GPTSwap is busy. Try the request again.")
+            })
+        })
+    });
+    if broker.is_err() {
+        app.label("settingsStatus", "Локальный MCP-сервер недоступен.");
+    }
+    app.render();
+    app.update_tray_tooltip();
+    app.poll();
+
+    let mut window = MaybeUninit::<RNativeWindow>::uninit();
+    let hwnd = if unsafe { Rwindow_get_native_handle(root, window.as_mut_ptr()) } != 0 {
+        unsafe { window.assume_init().window as HWND }
+    } else {
+        null_mut()
+    };
+    let liquid = app.widget("liquid");
+    let mut animation = 0;
+    let now = Instant::now();
+    let wall = model::now();
+    let mut next_poll = app.poll_deadline(wall, now);
+    let mut next_table = app.table_deadline(wall, now);
+    let mut redraw = true;
+    loop {
+        let visible = !app.tray_hidden && unsafe { IsIconic(hwnd) == 0 };
+        let animate = visible && unsafe { Rget_animations_enabled() != 0 };
+        if animate && animation == 0 {
+            animation = unsafe {
+                Rtimer_create(
+                    LIQUID_INTERVAL,
+                    1,
+                    Some(liquid_tick),
+                    std::ptr::from_ref(&liquid).cast_mut().cast(),
+                )
+            };
+        } else if !animate && animation != 0 {
+            unsafe { Rtimer_destroy(animation) };
+            animation = 0;
+        }
+        let now = Instant::now();
+        let table_clock = if visible && app.pane == Pane::Accounts {
+            next_table
+        } else {
+            None
+        };
+        let deadline = next_poll.into_iter().chain(table_clock).min();
+        let timeout = if redraw {
+            0.0
+        } else {
+            deadline.map_or(-1.0, |at| at.saturating_duration_since(now).as_secs_f64())
+        };
+        if unsafe { Rwait_frame(timeout) } == 0 {
+            break;
+        }
+        let mut changed = false;
+        while let Ok(event) = rx.try_recv() {
+            app.event(event);
+            changed = true;
+        }
+        if unsafe { Ris_running() } == 0 {
+            break;
+        }
+        let minimized = unsafe { IsIconic(hwnd) != 0 };
+        if app.prefs.minimize_to_tray && app.tray != 0 && !app.tray_hidden && minimized {
+            app.hide_to_tray();
+        }
+        let now = Instant::now();
+        let poll_due = next_poll.is_some_and(|at| at <= now);
+        if changed || poll_due {
+            app.poll();
+            app.update_tray_tooltip();
+            next_poll = app.poll_deadline(model::now(), now);
+        }
+        redraw = !app.tray_hidden
+            && !minimized
+            && (changed || poll_due || table_clock.is_some_and(|at| at <= now));
+        if redraw {
+            app.render();
+            next_table = app.table_deadline(model::now(), now);
+        }
+    }
+    drop(broker);
+    if let Some(job) = app.job.take() {
+        job.cancel.request();
+        let _ = job.handle.join();
+    }
+    unsafe {
+        if animation != 0 {
+            Rtimer_destroy(animation);
+        }
+        Rshutdown();
+    }
+    Ok(())
+}
+
+fn post(tx: &mpsc::Sender<Event>, event: Event) {
+    if tx.send(event).is_ok() {
+        unsafe {
+            Rwake_up();
+        }
+    }
+}
+
+unsafe extern "C" fn tray_click(_: Rid, button: RMouseButton, data: *mut c_void) {
+    if button == R_MOUSE_LEFT {
+        let tx = unsafe { &*data.cast::<mpsc::Sender<Event>>() };
+        post(tx, Event::Action(Action::ShowWindow));
+    }
+}
+
+unsafe extern "C" fn liquid_tick(_: Rid, data: *mut c_void) {
+    // Raven runs timers during the Win32 move/resize loop as well.
+    unsafe { Rwidget_invalidate(*data.cast::<Rid>()) };
+}
+
+unsafe extern "C" fn notification_clicked(
+    tag: *const c_char,
+    event: RNotificationEvent,
+    _: *const c_char,
+    data: *mut c_void,
+) {
+    if event == R_NOTIFICATION_ACTIVATED
+        && let Some(key) = text(tag).strip_prefix(ACCOUNT_NOTICE_TAG)
+    {
+        let tx = unsafe { &*data.cast::<mpsc::Sender<Event>>() };
+        post(tx, Event::Action(Action::ShowAccount(key.to_owned())));
+    }
+}
+
+unsafe extern "C" fn cell_text(_: Rid, row: i32, column: i32, data: *mut c_void) -> *const c_char {
+    // Raven reads these pointers on the UI thread. Each CString lives in the
+    // row cache until the next repaint updates that row.
+    let rows = unsafe { &*data.cast::<TableRows>() }.borrow();
+    rows.get(row as usize)
+        .and_then(|row| row.values.get(column as usize))
+        .map_or(null(), |value| value.as_ptr())
+}
+
+unsafe extern "C" fn cell_color(
+    _: Rid,
+    row: i32,
+    column: i32,
+    r: *mut f32,
+    g: *mut f32,
+    b: *mut f32,
+    a: *mut f32,
+    data: *mut c_void,
+) -> i32 {
+    let rows = unsafe { &*data.cast::<TableRows>() }.borrow();
+    if column != 0 || !rows.get(row as usize).is_some_and(|row| row.active) {
+        return 0;
+    }
+    unsafe {
+        (*r, *g, *b, *a) = (0.42, 0.84, 0.57, 1.0);
+    }
+    1
+}
+
+fn run_ping(
+    accounts: &[Account],
+    keys: &[String],
+    cancel: &Cancellation,
+    tx: &mpsc::Sender<Event>,
+) {
+    let (active, mut active_usage) = if cancel.is_cancelled() {
+        (None, None)
+    } else {
+        session::active_limits(keys).unwrap_or_default()
+    };
+    check_accounts(
+        accounts,
+        cancel,
+        |account, key| {
+            if active.as_deref() == Some(key) {
+                active_usage
+                    .take()
+                    .ok_or_else(|| io::Error::other("Codex не вернул лимиты активного аккаунта."))
+            } else {
+                session::inactive_limits(account, cancel)
+            }
+        },
+        |event| post(tx, event),
+    );
+}
+
+fn check_accounts(
+    accounts: &[Account],
+    cancel: &Cancellation,
+    mut check: impl FnMut(&Account, &str) -> io::Result<Usage>,
+    mut report: impl FnMut(Event),
+) {
+    let mut succeeded = 0;
+    let mut failed = 0;
+    let mut first_error = None;
+    let total = accounts.len();
+    for (index, account) in accounts.iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        report(Event::Progress(format!(
+            "Проверяю {} из {total} · {}",
+            index + 1,
+            account.name()
+        )));
+        let key = account.key();
+        let result = check(account, &key);
+        match &result {
+            Ok(_) => succeeded += 1,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
+            Err(error) => {
+                failed += 1;
+                first_error.get_or_insert_with(|| error.to_string());
+            }
+        }
+        report(Event::PingResult(key, result));
+    }
+    let message = if succeeded + failed < total {
+        format!("Проверка отменена · обновлено {succeeded} из {total}")
+    } else if total == 1 {
+        first_error.unwrap_or_else(|| "Лимиты обновлены.".to_owned())
+    } else {
+        format!("Обновлено {succeeded} из {total} · ошибок {failed}")
+    };
+    report(Event::PingFinished(message));
+}
+
+impl App {
+    fn init_settings(&self, error: Option<String>) {
+        self.set_checked("minimizeToTray", self.prefs.minimize_to_tray);
+        self.set_checked("reopenChats", self.prefs.reopen_interrupted_chats);
+        self.set_checked("waitForTasks", self.prefs.wait_for_tasks);
+        self.set_checked("balanceLimits", self.prefs.balance_limits);
+        self.set_checked("mcpEnabled", self.prefs.mcp_enabled);
+        unsafe {
+            Rspin_box_set_value(
+                self.widget("swapWarning"),
+                f64::from(self.prefs.swap_warning_percent.min(100)),
+            );
+        }
+        let startup = native::starts_with_windows();
+        self.set_checked(
+            "startWithWindows",
+            startup.as_ref().copied().unwrap_or(false),
+        );
+        if let Some(error) = error.or_else(|| startup.err().map(|e| e.to_string())) {
+            self.label("settingsStatus", &error);
+        }
+    }
+
+    fn set_checked(&self, name: &str, checked: bool) {
+        unsafe {
+            Rcheckbox_set_checked(self.widget(name), checked.into());
+        }
+    }
+
+    fn checked(&self, name: &str) -> bool {
+        unsafe { Rcheckbox_is_checked(self.widget(name)) != 0 }
+    }
+
+    fn save_task_setting(&mut self, name: &str, previous: bool, set: fn(&mut Preferences, bool)) {
+        let enabled = self.checked(name);
+        if enabled == previous {
+            return;
+        }
+        let mut prefs = self.prefs;
+        set(&mut prefs, enabled);
+        match store::save_preferences(&self.dir, prefs) {
+            Ok(()) => {
+                self.prefs = prefs;
+                self.retry_switch_at = Instant::now();
+                self.label("settingsStatus", "");
+            }
+            Err(error) => {
+                self.set_checked(name, previous);
+                self.label("settingsStatus", &error.to_string());
+            }
+        }
+    }
+
+    fn create_tray(&mut self) -> io::Result<()> {
+        unsafe {
+            self.tray = Rtray_create();
+            if self.tray == 0 {
+                return Err(io::Error::other("Не удалось добавить значок в трей."));
+            }
+            let menu = Rwidget_create(R_WIDGET_MENU);
+            let open = Rmenu_add_item(menu, c("Открыть GPTSwap").as_ptr());
+            let swap = Rmenu_add_item(menu, c("Переключить на лучший аккаунт").as_ptr());
+            let force = Rmenu_add_item(menu, c("Переключить сейчас").as_ptr());
+            let release = Rmenu_add_item(menu, c("Снять бронь MCP").as_ptr());
+            let exit = Rmenu_add_item(menu, c("Выход").as_ptr());
+            Rwidget_set_action(open, c("show-window").as_ptr());
+            Rwidget_set_action(swap, c("auto-switch").as_ptr());
+            Rwidget_set_action(force, c("force-switch").as_ptr());
+            Rwidget_set_action(release, c("release-mcp-lease").as_ptr());
+            Rwidget_set_action(exit, c("exit-app").as_ptr());
+            Rtray_set_menu(self.tray, menu);
+            Rtray_set_tooltip(self.tray, c("GPTSwap").as_ptr());
+            Rtray_set_clicked_callback(
+                self.tray,
+                Some(tray_click),
+                std::ptr::from_mut(self.callback_tx.as_mut()).cast(),
+            );
+            Rtray_set_icon(self.tray, ICON_RGBA.as_ptr(), ICON_SIDE, ICON_SIDE);
+        }
+        Ok(())
+    }
+
+    fn update_tray_tooltip(&mut self) {
+        if self.tray == 0 {
+            return;
+        }
+        let now = model::now();
+        let available = self
+            .accounts
+            .iter()
+            .filter(|account| {
+                account
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.available(now))
+                    .is_some()
+            })
+            .count();
+        let reset = self
+            .accounts
+            .iter()
+            .filter_map(|account| account.usage.as_ref())
+            .flat_map(Usage::reset_times)
+            .filter(|&at| at > now)
+            .min();
+        let mut tooltip = format!("GPTSwap · доступно {available} из {}", self.accounts.len());
+        if let Some((account, _)) = self.best_for_swap(now) {
+            let name: String = account.name().chars().take(24).collect();
+            tooltip.push_str(&format!("\nСледующий: {name}"));
+        }
+        if let Some(at) = reset {
+            let delta = if at - now < 60 {
+                "< 1 мин".into()
+            } else {
+                model::countdown(at - now)
+            };
+            tooltip.push_str(&format!("\nСброс через {delta}"));
+        }
+        if tooltip != self.tray_tooltip {
+            unsafe { Rtray_set_tooltip(self.tray, c(&tooltip).as_ptr()) };
+            self.tray_tooltip = tooltip;
+        }
+    }
+
+    fn best_for_swap(&self, now: u64) -> Option<(&Account, u8)> {
+        model::best_for_swap(
+            &self.accounts,
+            self.active.as_deref(),
+            now,
+            self.prefs.balance_limits,
+        )
+    }
+
+    fn hide_to_tray(&mut self) {
+        self.tray_hidden = true;
+        unsafe {
+            Rwindow_hide(self.root);
+        }
+    }
+
+    fn show_window(&mut self) {
+        self.tray_hidden = false;
+        unsafe { Rwindow_focus(self.root) };
+    }
+
+    fn show_account(&mut self, key: &str) {
+        self.show_window();
+        self.pane(Pane::Accounts);
+        self.render();
+        if let Some(row) = self.order.iter().position(|email| email == key) {
+            self.selection = Some(key.to_owned());
+            unsafe {
+                Rtable_set_selected(self.table, row as i32);
+                Rtable_scroll_to_row(self.table, row as i32);
+            }
+        }
+    }
+
+    fn notify(&self, key: Option<&str>, title: &str, body: &str) {
+        let tag = key.map_or_else(
+            || c("gptswap.notice"),
+            |key| c(&format!("{ACCOUNT_NOTICE_TAG}{key}")),
+        );
+        let title = c(title);
+        let body = c(body);
+        unsafe {
+            Rnotification_show_desc(&RNotificationDesc {
+                size: std::mem::size_of::<RNotificationDesc>() as u32,
+                tag: tag.as_ptr(),
+                title: title.as_ptr(),
+                body: body.as_ptr(),
+                urgency: R_NOTIFICATION_NORMAL,
+                icon: null(),
+                actions: null(),
+                action_count: 0,
+                window: self.root,
+            });
+        }
+    }
+
+    fn cells_pointer(&self) -> *mut c_void {
+        std::ptr::from_ref(self.cells.as_ref()).cast_mut().cast()
+    }
+
+    fn widget(&self, name: &str) -> Rid {
+        widget_find(self.root, name)
+    }
+    fn label(&self, name: &str, value: &str) {
+        unsafe {
+            Rlabel_set_text(self.widget(name), c(value).as_ptr());
+        }
+    }
+    fn status(&self, value: &str) {
+        self.label("status", value);
+    }
+    fn field(&self, name: &str) -> String {
+        text(unsafe { Rtext_input_get_text(self.widget(name)) })
+    }
+    fn set_field(&self, name: &str, value: &str) {
+        unsafe {
+            Rtext_input_set_text(self.widget(name), c(value).as_ptr());
+        }
+    }
+    fn enabled(&self, name: &str, enabled: bool) {
+        unsafe {
+            Rwidget_set_enabled(self.widget(name), enabled.into());
+        }
+    }
+
+    fn pane(&mut self, pane: Pane) {
+        if self.pane == Pane::Editor && pane != Pane::Editor {
+            for field in ["email", "password", "secret"] {
+                self.set_field(field, "");
+            }
+        }
+        if self.pane == Pane::Settings && pane != Pane::Settings {
+            self.set_field("backupPassword", "");
+            self.set_field("backupConfirm", "");
+        }
+        self.pane = pane;
+        for (mode, name) in [
+            (Pane::Accounts, "accountsPane"),
+            (Pane::Editor, "editor"),
+            (Pane::Settings, "settingsPane"),
+        ] {
+            unsafe {
+                Rwidget_set_visibility(
+                    self.widget(name),
+                    if pane == mode { R_VISIBLE } else { R_COLLAPSED },
+                );
+            }
+        }
+        for (mode, name) in [
+            (Pane::Accounts, "accountsTab"),
+            (Pane::Settings, "settingsTab"),
+        ] {
+            unsafe {
+                Rbutton_set_style(
+                    self.widget(name),
+                    if pane == mode {
+                        R_BUTTON_PRIMARY
+                    } else {
+                        R_BUTTON_DEFAULT
+                    },
+                );
+            }
+        }
+    }
+
+    fn selected_key(&self) -> Option<String> {
+        let row = unsafe { Rtable_get_selected(self.table) };
+        self.order
+            .get(row as usize)
+            .cloned()
+            .or_else(|| self.selection.clone())
+    }
+
+    fn render(&mut self) {
+        let now = model::now();
+        self.selection = self.selected_key();
+        let mut accounts: Vec<_> = self.accounts.iter().collect();
+        match self.sort {
+            SortColumn::FiveHour | SortColumn::Weekly => accounts.sort_by_key(|a| {
+                model::rank(
+                    a.usage.as_ref(),
+                    now,
+                    self.sort == SortColumn::Weekly,
+                    self.descending,
+                )
+            }),
+            SortColumn::Account if self.descending => {
+                accounts.sort_by_cached_key(|a| Reverse(a.name().to_lowercase()))
+            }
+            SortColumn::Account => accounts.sort_by_cached_key(|a| a.name().to_lowercase()),
+            SortColumn::Resets => accounts.sort_by_key(|a| {
+                optional_sort_key(
+                    a.usage.as_ref().and_then(|u| u.saved_resets).map(u64::from),
+                    self.descending,
+                )
+            }),
+            SortColumn::Checked => accounts.sort_by_key(|a| {
+                optional_sort_key(a.usage.as_ref().map(|u| u.checked_at), self.descending)
+            }),
+        }
+        let order: Vec<_> = accounts.iter().map(|a| a.key()).collect();
+        let reordered = order != self.order;
+        let mut cache = self.cells.borrow_mut();
+        let count_changed = cache.len() != order.len();
+        let mut changed = reordered;
+        cache.truncate(order.len());
+        for (row, account) in accounts.into_iter().enumerate() {
+            let key = account.key();
+            let usage = account.usage.as_ref();
+            let name = if account.name() == account.email {
+                account.email.clone()
+            } else {
+                format!("{} · {}", account.name(), account.email)
+            };
+            let active = self.active.as_ref() == Some(&key);
+            let note = self.retries.get(&key).map_or("", |r| r.note);
+            let checked = if !note.is_empty() {
+                note.to_owned()
+            } else {
+                usage.map_or("—".to_owned(), |u| {
+                    let age = now.saturating_sub(u.checked_at);
+                    if age < 60 {
+                        "Только что".to_owned()
+                    } else {
+                        format!("{} назад", model::countdown(age))
+                    }
+                })
+            };
+            let cells = [
+                if active { format!("●  {name}") } else { name },
+                model::describe(usage.and_then(|u| u.five_hour), now),
+                model::describe(usage.and_then(|u| u.weekly), now),
+                usage
+                    .and_then(|u| u.saved_resets)
+                    .map_or("—".to_owned(), |n| n.to_string()),
+                checked,
+            ];
+            if !cache.get(row).is_some_and(|old| {
+                old.active == active
+                    && old
+                        .values
+                        .iter()
+                        .zip(&cells)
+                        .all(|(old, value)| old.as_bytes() == value.as_bytes())
+            }) {
+                let row_data = CellRow {
+                    active,
+                    values: cells.map(|s| c(&s)),
+                };
+                if let Some(old) = cache.get_mut(row) {
+                    *old = row_data;
+                } else {
+                    cache.push(row_data);
+                }
+                changed = true;
+            }
+        }
+        drop(cache);
+        if reordered {
+            let selected = self
+                .selection
+                .as_ref()
+                .and_then(|key| order.iter().position(|email| email == key))
+                .or_else(|| (!order.is_empty()).then_some(0));
+            self.selection = selected.map(|row| order[row].clone());
+            self.order = order;
+            unsafe {
+                if count_changed {
+                    Rtable_set_virtual_rows(
+                        self.table,
+                        self.order.len() as i32,
+                        Some(cell_text),
+                        self.cells_pointer(),
+                    );
+                }
+                Rtable_set_selected(self.table, selected.map_or(-1, |row| row as i32));
+            }
+        }
+        if changed {
+            unsafe {
+                Rwidget_invalidate(self.table);
+            }
+        }
+        let busy = self.interactive();
+        let reserved = self.mcp_reserved();
+        self.enabled("switch", !busy && !reserved && !self.order.is_empty());
+        self.enabled("ping", !busy && self.selection.is_some());
+        self.enabled("pingAll", !busy && !self.accounts.is_empty());
+        self.enabled("edit", !busy && !reserved && !self.order.is_empty());
+        let cancellable = self.queued.is_some()
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.kind != Job::Background && job.cancel.can_cancel());
+        self.enabled("cancel", cancellable);
+        unsafe {
+            Rbutton_set_style(
+                self.widget("cancel"),
+                if cancellable {
+                    R_BUTTON_PRIMARY
+                } else {
+                    R_BUTTON_DEFAULT
+                },
+            );
+        }
+        self.enabled("add", !busy && !reserved);
+        self.enabled("import", !busy && !reserved);
+        self.enabled("restore", !busy && !reserved);
+    }
+
+    fn interactive(&self) -> bool {
+        self.queued.is_some()
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.kind != Job::Background)
+    }
+
+    fn enqueue(&mut self, request: Request, message: &str) {
+        if let Some(job) = &self.job {
+            job.cancel.request();
+        }
+        self.queued = Some(request);
+        self.retry_switch_at = Instant::now();
+        self.status(message);
+    }
+
+    fn start(
+        &mut self,
+        kind: Job,
+        work: impl FnOnce(Arc<Cancellation>, mpsc::Sender<Event>) + Send + 'static,
+    ) {
+        let cancel = Arc::new(Cancellation::default());
+        let thread_cancel = cancel.clone();
+        let tx = self.tx.clone();
+        let handle = thread::spawn(move || work(thread_cancel, tx));
+        self.job = Some(Running {
+            cancel,
+            handle,
+            kind,
+        });
+    }
+
+    fn finish(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = job.handle.join();
+        }
+    }
+
+    fn inactive_deadline(
+        &self,
+        key: &str,
+        usage: &Usage,
+        wall: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        if self.active.as_deref() == Some(key) {
+            return None;
+        }
+        let reset = usage
+            .reset_times()
+            .filter(|&at| at > wall)
+            .min()
+            .and_then(|at| now.checked_add(Duration::from_secs(at - wall)));
+        let expired = usage.expired(wall);
+        let retry = (expired != [None; 2]).then(|| {
+            self.retries
+                .get(key)
+                .filter(|r| r.expired == expired)
+                .map_or(now, |r| r.next)
+        });
+        reset.into_iter().chain(retry).min()
+    }
+
+    fn poll_deadline(&self, wall: u64, now: Instant) -> Option<Instant> {
+        let lease = self.lease_deadline();
+        if self.job.is_some() {
+            return lease;
+        }
+        let queued_at = self.queued.as_ref().map(|_| self.retry_switch_at);
+        if self.accounts.is_empty() {
+            return queued_at.into_iter().chain(lease).min();
+        }
+        let mut deadline = queued_at.map_or(self.next_active, |at| at.min(self.next_active));
+        for account in &self.accounts {
+            let Some(usage) = &account.usage else {
+                continue;
+            };
+            let key = account.key();
+            let next = if self.active.as_ref() == Some(&key) {
+                usage
+                    .reset_times()
+                    .filter(|&at| at > self.clock)
+                    .min()
+                    .and_then(|at| now.checked_add(Duration::from_secs(at.saturating_sub(wall))))
+            } else {
+                self.inactive_deadline(&key, usage, wall, now)
+            };
+            if let Some(next) = next {
+                deadline = deadline.min(next);
+            }
+        }
+        Some(lease.map_or(deadline, |at| at.min(deadline)))
+    }
+
+    fn table_deadline(&self, wall: u64, now: Instant) -> Option<Instant> {
+        self.accounts
+            .iter()
+            .filter_map(|a| a.usage.as_ref())
+            .map(|usage| usage.display_update_after(wall))
+            .min()
+            .map(|seconds| now + Duration::from_secs(seconds))
+    }
+
+    fn refresh_active(&mut self) {
+        let registered: Vec<_> = self.accounts.iter().map(Account::key).collect();
+        self.start(Job::Background, move |_, tx| {
+            post(&tx, Event::Active(session::active_limits(&registered)))
+        });
+    }
+
+    fn start_switch(&mut self, account: Account) {
+        let key = account.key();
+        let reopen_interrupted_chats = self.prefs.reopen_interrupted_chats;
+        self.status(&format!("Вход в {}…", account.name()));
+        self.start(Job::Switch, move |cancel, tx| {
+            let result = session::switch(
+                &account,
+                &cancel,
+                reopen_interrupted_chats,
+                &|message| post(&tx, Event::Progress(message.to_owned())),
+                &|usage| post(&tx, Event::Snapshot(key.clone(), usage)),
+            );
+            post(&tx, Event::Switched(key, result));
+        });
+    }
+
+    fn start_auto_switch(&mut self, now: u64) {
+        let Some((account, remaining)) = self.best_for_swap(now) else {
+            let message = "Нет другого аккаунта с доступными подтверждёнными лимитами.";
+            self.status(message);
+            self.notify(None, "Автосвап", message);
+            return;
+        };
+        let account = account.clone();
+        if remaining < self.prefs.swap_warning_percent {
+            let next_reset = self
+                .accounts
+                .iter()
+                .filter_map(|a| a.usage.as_ref())
+                .flat_map(Usage::reset_times)
+                .filter(|&at| at > now)
+                .min();
+            let next_reset = next_reset.map_or_else(
+                || "Время ближайшего сброса неизвестно.".to_owned(),
+                |at| format!("Ближайший сброс через {}.", model::countdown(at - now)),
+            );
+            self.notify(
+                Some(&account.key()),
+                "Автосвап · мало лимита",
+                &format!(
+                    "{} · осталось {remaining}% за 5 часов. {next_reset}",
+                    account.name()
+                ),
+            );
+        }
+        self.start_switch(account);
+    }
+
+    fn prepare_queued_switch(&mut self, now: Instant) -> bool {
+        if self.retry_switch_at > now {
+            return false;
+        }
+        if self.prefs.wait_for_tasks && self.queued.as_ref().is_some_and(Request::waits_for_tasks) {
+            let message = match task_resume::active() {
+                Ok(tasks) if tasks.is_empty() => return true,
+                Ok(tasks) => format!("Жду завершения задач Codex · выполняется {}", tasks.len()),
+                Err(_) => "Состояние задач недоступно · в трее есть «Переключить сейчас»".into(),
+            };
+            self.retry_switch_at = now + Duration::from_secs(5);
+            if let Some(lease) = self
+                .lease
+                .as_mut()
+                .filter(|lease| lease.state == LeaseState::Switching)
+            {
+                lease.state = LeaseState::Waiting;
+            }
+            self.status(&message);
+            return false;
+        }
+        true
+    }
+
+    fn poll(&mut self) {
+        self.expire_lease();
+        let now = model::now();
+        let timer = Instant::now();
+        if self
+            .accounts
+            .iter()
+            .filter(|a| self.active.as_deref() == Some(a.key().as_str()))
+            .filter_map(|a| a.usage.as_ref())
+            .any(|usage| usage.expired(now) != usage.expired(self.clock))
+        {
+            self.next_active = timer;
+        }
+        self.clock = now;
+        if self.job.is_some() {
+            return;
+        }
+        if self.queued.is_some()
+            && self.prepare_queued_switch(timer)
+            && let Some(request) = self.queued.take()
+        {
+            match request {
+                Request::Switch { key, .. } => {
+                    if let Some(account) = self.accounts.iter().find(|a| a.key() == key).cloned() {
+                        if let Some(lease) = self.lease.as_mut().filter(|lease| lease.key == key) {
+                            lease.state = LeaseState::Switching;
+                        }
+                        self.start_switch(account);
+                    } else if let Some(lease) = self.lease.as_mut().filter(|lease| lease.key == key)
+                    {
+                        lease.state = LeaseState::Failed;
+                        lease.error = Some("account_removed");
+                    }
+                }
+                Request::AutoSwitch { force } if !self.active_checked => {
+                    self.queued = Some(Request::AutoSwitch { force });
+                    self.refresh_active();
+                }
+                Request::AutoSwitch { .. } => self.start_auto_switch(now),
+                Request::Ping(keys) => {
+                    let accounts = self
+                        .accounts
+                        .iter()
+                        .filter(|a| keys.contains(&a.key()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    self.start(Job::Ping, move |cancel, tx| {
+                        run_ping(&accounts, &keys, &cancel, &tx)
+                    });
+                }
+            }
+            return;
+        }
+        if self.accounts.is_empty() {
+            return;
+        }
+        if timer >= self.next_active {
+            self.refresh_active();
+            return;
+        }
+        for account in &self.accounts {
+            let key = account.key();
+            let Some(usage) = &account.usage else {
+                continue;
+            };
+            if !self
+                .inactive_deadline(&key, usage, now, timer)
+                .is_some_and(|at| at <= timer)
+            {
+                continue;
+            }
+            let expired = usage.expired(now);
+            let account = account.clone();
+            self.start(Job::Background, move |cancel, tx| {
+                post(
+                    &tx,
+                    Event::Inactive(key, expired, session::inactive_limits(&account, &cancel)),
+                )
+            });
+            break;
+        }
+    }
+
+    fn snapshot(&mut self, key: &str, mut usage: Usage, background: bool) {
+        if let Some(account) = self.accounts.iter_mut().find(|a| a.key() == key) {
+            if let Some(old) = &account.usage {
+                usage.five_hour = usage.five_hour.or(old.five_hour);
+                usage.weekly = usage.weekly.or(old.weekly);
+            }
+            if account
+                .usage
+                .as_ref()
+                .is_some_and(|old| old == &usage || old.checked_at > usage.checked_at)
+            {
+                return;
+            }
+            let notification = (background
+                && usage.recovered_from(account.usage.as_ref(), model::now()))
+            .then(|| format!("{} · снова можно работать в Codex.", account.name()));
+            account.usage = Some(usage);
+            self.retries.remove(key);
+            if let Err(error) = store::save(&self.dir, &self.accounts, false) {
+                self.status(&format!("Не удалось сохранить лимиты. {error}"));
+            }
+            if let Some(body) = notification {
+                self.notify(Some(key), "Лимит на 5 часов снова доступен", &body);
+            }
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Action(action) => self.action(action),
+            Event::Progress(message) => {
+                if let Some(lease) = self.lease.as_mut()
+                    && matches!(
+                        lease.state,
+                        LeaseState::Switching | LeaseState::Verification
+                    )
+                {
+                    if message.starts_with("Введите номер телефона") {
+                        lease.state = LeaseState::Verification;
+                    } else if message.starts_with("Обновляю лимиты") {
+                        lease.state = LeaseState::Switching;
+                    }
+                }
+                self.status(&message);
+            }
+            Event::Snapshot(key, usage) => self.snapshot(&key, usage, false),
+            Event::PingResult(key, result) => match result {
+                Ok(usage) => self.snapshot(&key, usage, false),
+                Err(error) => {
+                    let expired = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.key() == key)
+                        .and_then(|a| a.usage.as_ref())
+                        .map_or([None; 2], |u| u.expired(model::now()));
+                    let (seconds, note) = if error.kind() == io::ErrorKind::PermissionDenied {
+                        (1800, "Вход ограничен")
+                    } else {
+                        (300, "Ошибка проверки")
+                    };
+                    self.retries.insert(
+                        key,
+                        Recheck {
+                            expired,
+                            next: Instant::now() + Duration::from_secs(seconds),
+                            note,
+                        },
+                    );
+                }
+            },
+            Event::PingFinished(message) => {
+                self.finish();
+                self.refresh_finished_at = Some(model::now());
+                self.next_active = Instant::now() + Duration::from_secs(60);
+                self.status(&message);
+            }
+            Event::Active(result) => {
+                self.finish();
+                self.active_checked = true;
+                match result {
+                    Ok((email, usage)) => {
+                        let retry = usage.is_none()
+                            && self
+                                .accounts
+                                .iter()
+                                .any(|a| email.as_ref() == Some(&a.key()));
+                        self.next_active =
+                            Instant::now() + Duration::from_secs(if retry { 15 } else { 60 });
+                        if let (Some(key), Some(usage)) = (&email, usage) {
+                            self.snapshot(key, usage, true);
+                        }
+                        self.active = email;
+                        self.mcp_verify_account();
+                    }
+                    Err(_) => self.next_active = Instant::now() + Duration::from_secs(15),
+                }
+            }
+            Event::Inactive(key, expired, result) => {
+                self.finish();
+                let (seconds, note) = match result {
+                    Ok(usage) => {
+                        self.snapshot(&key, usage, true);
+                        (300, "")
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        (1800, "Вход ограничен")
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => (15, ""),
+                    Err(_) => (300, "Повтор позже"),
+                };
+                self.retries.insert(
+                    key,
+                    Recheck {
+                        expired,
+                        next: Instant::now() + Duration::from_secs(seconds),
+                        note,
+                    },
+                );
+            }
+            Event::Switched(key, result) => {
+                self.finish();
+                self.next_active = Instant::now();
+                let managed = self.lease.as_ref().is_some_and(|lease| lease.key == key);
+                if result.is_ok() {
+                    self.active = Some(key.clone());
+                }
+                self.mcp_switch_finished(&key, &result);
+                match result {
+                    Ok(outcome) => {
+                        self.retries.remove(&key);
+                        if let Some(continuation) = outcome.reopened {
+                            let (message, needs_attention) = match continuation {
+                                session::ChatContinuation::Checked {
+                                    opened,
+                                    queued,
+                                    started,
+                                    total,
+                                } => (
+                                    format!(
+                                        "Открыто {opened}/{total} · «Продолжи» в очереди {} · запущено {started}",
+                                        queued - started
+                                    ),
+                                    started < total,
+                                ),
+                                session::ChatContinuation::Unavailable => (
+                                    "Свап выполнен · не удалось проверить активные задачи".into(),
+                                    true,
+                                ),
+                            };
+                            self.status(&message);
+                            if needs_attention {
+                                self.notify(Some(&key), "Прерванные чаты", &message);
+                            }
+                        } else {
+                            self.status(if outcome.checked {
+                                "ChatGPT Desktop открыт · лимиты обновлены"
+                            } else {
+                                "ChatGPT Desktop открыт · перепроверю лимиты в фоне"
+                            });
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.status("Вход отменён.")
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.status(&message);
+                        if !managed {
+                            unsafe {
+                                Rmessage_box(
+                                    self.root,
+                                    c("Не удалось завершить переключение").as_ptr(),
+                                    c(&message).as_ptr(),
+                                    R_MESSAGE_OK,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Mcp(request, reply, deadline) => {
+                if Instant::now() < deadline {
+                    let _ = reply.send(self.mcp_request(request));
+                }
+            }
+        }
+    }
+
+    fn action(&mut self, action: Action) {
+        match action {
+            Action::ReleaseMcpLease => {
+                let result = self.release_lease();
+                if result["ok"] != true {
+                    self.status(if result["code"] == "switch_committed" {
+                        "Перезапуск уже начался. Снимите бронь после переключения."
+                    } else {
+                        "Активной брони MCP нет."
+                    });
+                }
+            }
+            Action::Switch | Action::AutoSwitch if self.mcp_reserved() => {
+                self.status("Desktop зарезервирован через MCP. Бронь можно снять в трее.");
+            }
+            Action::ForceSwitch
+                if self.mcp_reserved()
+                    && !matches!(self.queued, Some(Request::Switch { force: false, .. })) =>
+            {
+                self.status("Desktop зарезервирован через MCP. Бронь можно снять в трее.");
+            }
+            Action::Save | Action::Restore | Action::Import | Action::Edit | Action::Add
+                if self.mcp_reserved() =>
+            {
+                self.status("Снимите бронь MCP перед изменением аккаунтов.");
+            }
+            Action::Accounts => self.pane(Pane::Accounts),
+            Action::Settings => self.pane(Pane::Settings),
+            Action::TraySetting => {
+                let enabled = self.checked("minimizeToTray");
+                if enabled == self.prefs.minimize_to_tray {
+                    return;
+                }
+                let prefs = Preferences {
+                    minimize_to_tray: enabled,
+                    ..self.prefs
+                };
+                match store::save_preferences(&self.dir, prefs) {
+                    Ok(()) => {
+                        self.prefs = prefs;
+                        self.label("settingsStatus", "");
+                    }
+                    Err(error) => {
+                        self.set_checked("minimizeToTray", self.prefs.minimize_to_tray);
+                        self.label("settingsStatus", &error.to_string());
+                    }
+                }
+            }
+            Action::StartupSetting => {
+                let enabled = self.checked("startWithWindows");
+                match native::set_start_with_windows(enabled) {
+                    Ok(()) => self.label("settingsStatus", ""),
+                    Err(error) => {
+                        self.set_checked(
+                            "startWithWindows",
+                            native::starts_with_windows().unwrap_or(!enabled),
+                        );
+                        self.label("settingsStatus", &error.to_string());
+                    }
+                }
+            }
+            Action::SwapWarningSetting => {
+                let widget = self.widget("swapWarning");
+                let current = self.prefs.swap_warning_percent.min(100);
+                let percent = unsafe { Rspin_box_get_value(widget) }
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                if percent == current {
+                    return;
+                }
+                let prefs = Preferences {
+                    swap_warning_percent: percent,
+                    ..self.prefs
+                };
+                match store::save_preferences(&self.dir, prefs) {
+                    Ok(()) => {
+                        self.prefs = prefs;
+                        self.label("settingsStatus", "");
+                    }
+                    Err(error) => {
+                        unsafe { Rspin_box_set_value(widget, f64::from(current)) };
+                        self.label("settingsStatus", &error.to_string());
+                    }
+                }
+            }
+            Action::ReopenChatsSetting => self.save_task_setting(
+                "reopenChats",
+                self.prefs.reopen_interrupted_chats,
+                |p, enabled| p.reopen_interrupted_chats = enabled,
+            ),
+            Action::WaitSetting => {
+                self.save_task_setting("waitForTasks", self.prefs.wait_for_tasks, |p, enabled| {
+                    p.wait_for_tasks = enabled
+                })
+            }
+            Action::BalanceSetting => {
+                self.save_task_setting("balanceLimits", self.prefs.balance_limits, |p, enabled| {
+                    p.balance_limits = enabled
+                })
+            }
+            Action::McpSetting => {
+                let was_enabled = self.prefs.mcp_enabled;
+                self.save_task_setting("mcpEnabled", was_enabled, |p, enabled| {
+                    p.mcp_enabled = enabled
+                });
+                if was_enabled != self.prefs.mcp_enabled {
+                    if !self.prefs.mcp_enabled {
+                        self.revoke_lease();
+                    }
+                    self.label(
+                        "settingsStatus",
+                        if self.prefs.mcp_enabled {
+                            "MCP включён."
+                        } else {
+                            "MCP выключен."
+                        },
+                    );
+                }
+            }
+            Action::Close if self.prefs.minimize_to_tray && self.tray != 0 => self.hide_to_tray(),
+            Action::ShowWindow => self.show_window(),
+            Action::ShowAccount(key) => self.show_account(&key),
+            Action::Close | Action::Exit => unsafe {
+                Rquit(0);
+            },
+            Action::Sort(column, descending) => {
+                self.sort = column;
+                self.descending = descending;
+            }
+            Action::Add => self.edit(None),
+            Action::Edit => {
+                if let Some(key) = self.selected_key() {
+                    self.edit(Some(key));
+                }
+            }
+            Action::Save => self.save_editor(),
+            Action::Import => {
+                if let Some(path) = self.file_dialog(false, false) {
+                    match store::import_csv(&path).and_then(|accounts| self.import(accounts)) {
+                        Ok(count) => {
+                            self.pane(Pane::Accounts);
+                            self.status(&format!("Импортировано аккаунтов: {count}"));
+                        }
+                        Err(error) => self.label("settingsStatus", &error.to_string()),
+                    }
+                }
+            }
+            Action::Export => self.backup(true),
+            Action::Restore => self.backup(false),
+            Action::Switch => {
+                if self.interactive() {
+                    return;
+                }
+                if let Some(key) = self.selected_key() {
+                    self.enqueue(
+                        Request::Switch { key, force: false },
+                        "Готовлю переключение…",
+                    );
+                }
+            }
+            Action::AutoSwitch | Action::ForceSwitch => {
+                let force = matches!(action, Action::ForceSwitch);
+                if force
+                    && let Some(request) = self
+                        .queued
+                        .as_mut()
+                        .filter(|request| request.waits_for_tasks())
+                {
+                    request.force();
+                    self.retry_switch_at = Instant::now();
+                    if let Some(job) = &self.job {
+                        job.cancel.request();
+                    }
+                    self.status("Готовлю принудительное переключение…");
+                } else if self.interactive() {
+                    self.notify(None, "Автосвап", "Дождитесь завершения текущей операции.");
+                } else if self.accounts.is_empty() {
+                    self.start_auto_switch(model::now());
+                } else {
+                    self.enqueue(Request::AutoSwitch { force }, "Выбираю аккаунт по лимитам…");
+                }
+            }
+            Action::Ping(all) => {
+                if self.interactive() {
+                    return;
+                }
+                let keys = if all {
+                    self.order.clone()
+                } else {
+                    self.selected_key().into_iter().collect()
+                };
+                if !keys.is_empty() {
+                    self.enqueue(Request::Ping(keys), "Готовлю проверку лимитов…");
+                }
+            }
+            Action::Cancel => {
+                if self.lease.as_ref().is_some_and(|lease| {
+                    matches!(
+                        lease.state,
+                        LeaseState::Waiting | LeaseState::Switching | LeaseState::Verification
+                    )
+                }) {
+                    let _ = self.release_lease();
+                    return;
+                }
+                let queued = self.queued.take();
+                if let Some(job) = &self.job
+                    && job.kind != Job::Background
+                    && job.cancel.request()
+                {
+                    self.status(if job.kind == Job::Ping {
+                        "Отменяю проверку…"
+                    } else {
+                        "Отменяю вход…"
+                    });
+                } else if queued.is_some() {
+                    self.status("Отменено.");
+                }
+            }
+        }
+    }
+
+    fn edit(&mut self, key: Option<String>) {
+        let account = key
+            .as_ref()
+            .and_then(|key| self.accounts.iter().find(|a| a.key() == *key))
+            .cloned()
+            .unwrap_or_default();
+        self.editing = key;
+        self.pane(Pane::Editor);
+        self.label(
+            "editTitle",
+            if self.editing.is_some() {
+                "Изменить аккаунт"
+            } else {
+                "Новый аккаунт"
+            },
+        );
+        self.label("editStatus", "");
+        for (field, value) in [
+            ("email", account.email),
+            ("password", account.password),
+            ("secret", account.secret),
+        ] {
+            self.set_field(field, &value);
+        }
+    }
+
+    fn save_editor(&mut self) {
+        let account = Account {
+            email: self.field("email"),
+            password: self.field("password"),
+            secret: self.field("secret"),
+            ..Account::default()
+        };
+        let result = store::validate(account).and_then(|mut account| {
+            let key = account.key();
+            if self
+                .accounts
+                .iter()
+                .any(|a| a.key() == key && Some(&key) != self.editing.as_ref())
+            {
+                return Err(io::Error::other("Этот адрес уже есть в списке."));
+            }
+            let mut accounts = self.accounts.clone();
+            if let Some(old) = accounts
+                .iter_mut()
+                .find(|a| Some(a.key().as_str()) == self.editing.as_deref())
+            {
+                if old.key() == key {
+                    account.usage = old.usage.take();
+                }
+                account.label = std::mem::take(&mut old.label);
+                account.thread = std::mem::take(&mut old.thread);
+                *old = account;
+            } else {
+                accounts.push(account);
+            }
+            store::save(&self.dir, &accounts, true)?;
+            self.accounts = accounts;
+            self.retries.remove(&key);
+            self.next_active = Instant::now();
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.pane(Pane::Accounts);
+                self.status("Аккаунт сохранён.");
+            }
+            Err(e) => self.label("editStatus", &e.to_string()),
+        }
+    }
+
+    fn import(&mut self, incoming: Vec<Account>) -> io::Result<usize> {
+        let count = incoming.len();
+        let changed: Vec<_> = incoming.iter().map(Account::key).collect();
+        let mut accounts = self.accounts.clone();
+        store::merge(&mut accounts, incoming);
+        store::save(&self.dir, &accounts, true)?;
+        self.accounts = accounts;
+        for key in changed {
+            self.retries.remove(&key);
+        }
+        self.next_active = Instant::now();
+        Ok(count)
+    }
+
+    fn file_dialog(&self, save: bool, backup: bool) -> Option<PathBuf> {
+        let title = c(if save {
+            "Сохранить копию"
+        } else if backup {
+            "Открыть резервную копию"
+        } else {
+            "Импорт CSV"
+        });
+        let name = c(if backup {
+            "Копии GPTSwap"
+        } else {
+            "Таблицы CSV"
+        });
+        let pattern = c(if backup { "*.gptsbackup" } else { "*.csv" });
+        let filename = c("GPTSwap.gptsbackup");
+        let extension = c("gptsbackup");
+        let filter = RFileFilter {
+            name: name.as_ptr(),
+            patterns: pattern.as_ptr(),
+        };
+        let dialog = RFileDialogDesc {
+            parent: self.root,
+            title: title.as_ptr(),
+            directory: null(),
+            file_name: if save { filename.as_ptr() } else { null() },
+            filters: &filter,
+            filter_count: 1,
+            default_extension: if save { extension.as_ptr() } else { null() },
+            flags: 0,
+        };
+        let path = text(unsafe {
+            if save {
+                Rfile_dialog_save(&dialog)
+            } else {
+                Rfile_dialog_open(&dialog)
+            }
+        });
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+
+    fn backup(&mut self, export: bool) {
+        let password = self.field("backupPassword");
+        if password.is_empty()
+            || (export
+                && (password.chars().count() < 12 || password != self.field("backupConfirm")))
+        {
+            self.label(
+                "settingsStatus",
+                if export {
+                    "Укажите и повторите пароль длиной от 12 символов."
+                } else {
+                    "Введите пароль копии."
+                },
+            );
+            return;
+        }
+        let Some(path) = self.file_dialog(export, true) else {
+            return;
+        };
+        let result = if export {
+            store::export(&path, &self.accounts, &password)
+                .map(|()| "Резервная копия сохранена.".to_owned())
+        } else {
+            store::restore(&path, &password)
+                .and_then(|accounts| self.import(accounts))
+                .map(|count| format!("Восстановлено аккаунтов: {count}"))
+        };
+        match result {
+            Ok(message) => {
+                self.set_field("backupPassword", "");
+                self.set_field("backupConfirm", "");
+                self.label("settingsStatus", &message);
+            }
+            Err(error) => self.label("settingsStatus", &error.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_and_notification_clicks_route_to_the_right_window_action() {
+        let (mut tx, rx) = mpsc::channel();
+        let data = std::ptr::from_mut(&mut tx).cast();
+        let tag = c("account:fixture@example.test");
+        unsafe {
+            tray_click(0, R_MOUSE_LEFT, data);
+            notification_clicked(tag.as_ptr(), R_NOTIFICATION_ACTIVATED, null(), data);
+            notification_clicked(tag.as_ptr(), R_NOTIFICATION_DISMISSED, null(), data);
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::Action(Action::ShowWindow)
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::Action(Action::ShowAccount(key)) if key == "fixture@example.test"
+        ));
+        assert_eq!(rx.try_recv().err(), Some(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn batch_reports_each_result_and_keeps_checking_after_failure() {
+        let accounts = ["blocked@example.test", "available@example.test"].map(|email| Account {
+            email: email.into(),
+            ..Default::default()
+        });
+        let mut results = Vec::new();
+        let mut message = String::new();
+        check_accounts(
+            &accounts,
+            &Cancellation::default(),
+            |_, key| {
+                if key.starts_with("blocked") {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Проверка входа",
+                    ))
+                } else {
+                    Ok(Usage::default())
+                }
+            },
+            |event| match event {
+                Event::PingResult(key, result) => results.push((key, result.is_ok())),
+                Event::PingFinished(summary) => message = summary,
+                _ => {}
+            },
+        );
+        assert_eq!(
+            results,
+            [
+                ("blocked@example.test".into(), false),
+                ("available@example.test".into(), true)
+            ]
+        );
+        assert_eq!(message, "Обновлено 1 из 2 · ошибок 1");
+    }
+
+    #[test]
+    fn cancellation_keeps_finished_results_and_skips_other_accounts() {
+        let accounts = [Account::default(), Account::default()];
+        let cancel = Cancellation::default();
+        let mut checked = 0;
+        let mut message = String::new();
+        check_accounts(
+            &accounts,
+            &cancel,
+            |_, _| Ok(Usage::default()),
+            |event| match event {
+                Event::PingResult(_, Ok(_)) => {
+                    checked += 1;
+                    cancel.request();
+                }
+                Event::PingFinished(summary) => message = summary,
+                _ => {}
+            },
+        );
+        assert_eq!(checked, 1);
+        assert_eq!(message, "Проверка отменена · обновлено 1 из 2");
+    }
+}

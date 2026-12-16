@@ -1,0 +1,18 @@
+# GPTSwap
+
+[English](README.md) · [Скачать](https://github.com/MakarME/GPTSwap/releases/latest) · [MCP](docs/MCP.md)
+
+Переключение аккаунтов ChatGPT Desktop на Windows.
+
+- Лимиты за 5 часов и неделю. Уведомления о сбросе в трее.
+- Выбор аккаунта из трея. Продолжение прерванных задач Codex.
+- Импорт CSV и зашифрованные копии.
+
+Распакуйте архив и откройте `GPTSwap.exe`. Нужны Windows x64, ChatGPT Desktop, Codex CLI, Edge и драйвер Vulkan.
+
+![Список аккаунтов](docs/screenshots/accounts.jpg)
+![Настройки](docs/screenshots/settings.jpg)
+
+Сборка командой `pwsh -File build.ps1 -Test`. Нужны Rust, Git, CMake и Visual Studio 2022 Build Tools с Windows SDK. Интерфейс на [Raven](https://github.com/oscar-soirey/Raven).
+
+[GNU GPLv3](LICENSE)
