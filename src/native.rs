@@ -1,3 +1,5 @@
+use crate::i18n::local_format;
+use crate::i18n::tr;
 use crate::store::wide;
 use std::{
     ffi::{OsStr, OsString},
@@ -62,9 +64,10 @@ pub fn set_start_with_windows(enabled: bool) -> io::Result<()> {
     }
     let command = wide(&command);
     if enabled && command.len() > 260 {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
+            "The GPTSwap path is too long for startup.",
             "Слишком длинный путь к GPTSwap для автозапуска.",
-        ));
+        )));
     }
     let mut key: HKEY = null_mut();
     let opened = unsafe {
@@ -293,7 +296,9 @@ pub fn edge_path() -> io::Result<PathBuf> {
         .filter_map(std::env::var_os)
         .map(|root| PathBuf::from(root).join("Microsoft/Edge/Application/msedge.exe"))
         .find(|file| file.is_file())
-        .ok_or_else(|| io::Error::other("Microsoft Edge не найден."))
+        .ok_or_else(|| {
+            io::Error::other(tr("Microsoft Edge not found.", "Microsoft Edge не найден."))
+        })
 }
 
 pub fn codex_path() -> io::Result<PathBuf> {
@@ -314,7 +319,7 @@ pub fn codex_path() -> io::Result<PathBuf> {
                 .map(|dir| dir.join("codex.exe"))
                 .find(|path| path.is_file())
         })
-        .ok_or_else(|| io::Error::other("Не найден Codex CLI."))
+        .ok_or_else(|| io::Error::other(tr("Codex CLI not found.", "Не найден Codex CLI.")))
 }
 
 struct ProcessEntry {
@@ -406,9 +411,10 @@ fn desktop_processes() -> io::Result<Vec<DesktopProcess>> {
         };
         if handle.is_null() {
             if entry.name == "chatgpt.exe" && unsafe { GetLastError() } != ERROR_INVALID_PARAMETER {
-                return Err(io::Error::other(
+                return Err(io::Error::other(tr(
+                    "Windows could not verify the running ChatGPT Desktop.",
                     "Windows не дал проверить запущенный ChatGPT Desktop.",
-                ));
+                )));
             }
             continue;
         }
@@ -431,9 +437,10 @@ fn desktop_processes() -> io::Result<Vec<DesktopProcess>> {
             && image.is_err()
             && unsafe { WaitForSingleObject(process.handle.as_raw_handle(), 0) } == WAIT_TIMEOUT
         {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
+                "Windows could not identify the ChatGPT Desktop instance.",
                 "Windows не дал определить экземпляр ChatGPT Desktop.",
-            ));
+            )));
         } else if entry.name == "codex.exe"
             && image.is_ok_and(|path| path.contains("\\openai\\codex\\bin\\"))
         {
@@ -491,7 +498,10 @@ fn terminate_verified_process(process: &DesktopProcess) -> io::Result<()> {
         let handle = owned(handle);
         // Never terminate a different process if Windows has reused the PID.
         if unsafe { CompareObjectHandles(verified, handle.as_raw_handle()) } == 0 {
-            Err(io::Error::other("Идентификатор процесса изменился."))
+            Err(io::Error::other(tr(
+                "The process ID changed.",
+                "Идентификатор процесса изменился.",
+            )))
         } else {
             ok(unsafe { TerminateProcess(handle.as_raw_handle(), 1) })
         }
@@ -530,7 +540,8 @@ fn terminate_desktop() -> io::Result<()> {
                     continue;
                 }
                 terminate_verified_process(&process).map_err(|error| {
-                    io::Error::other(format!(
+                    io::Error::other(local_format!(
+                        "Could not stop the ChatGPT Desktop process (PID {}). {error}",
                         "Не удалось завершить процесс ChatGPT Desktop (PID {}). {error}",
                         process.pid
                     ))
@@ -539,9 +550,10 @@ fn terminate_desktop() -> io::Result<()> {
             }
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
+                "Windows did not confirm the previous ChatGPT Desktop stopped.",
                 "Windows не подтвердил завершение предыдущего ChatGPT Desktop.",
-            ));
+            )));
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -555,7 +567,12 @@ pub fn reopen_desktop(chat: &str, after_stop: impl FnOnce() -> Option<String>) -
         exe.as_deref()
             .filter(|p| p.is_file())
             .map(Path::as_os_str)
-            .ok_or_else(|| io::Error::other("Не найден ярлык ChatGPT Desktop."))
+            .ok_or_else(|| {
+                io::Error::other(tr(
+                    "The ChatGPT Desktop shortcut was not found.",
+                    "Не найден ярлык ChatGPT Desktop.",
+                ))
+            })
     };
     let target = if chat.is_empty() {
         default_target()?
@@ -576,9 +593,10 @@ pub fn reopen_desktop(chat: &str, after_stop: impl FnOnce() -> Option<String>) -
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
+                "Windows started ChatGPT Desktop, but its process has not appeared yet.",
                 "Windows принял запуск, но ChatGPT Desktop пока не появился.",
-            ));
+            )));
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -600,7 +618,10 @@ fn open_target(target: &OsStr) -> io::Result<()> {
         )
     };
     if (result as isize) <= 32 {
-        return Err(io::Error::other("Не удалось открыть ChatGPT Desktop."));
+        return Err(io::Error::other(tr(
+            "Could not open ChatGPT Desktop.",
+            "Не удалось открыть ChatGPT Desktop.",
+        )));
     }
     Ok(())
 }

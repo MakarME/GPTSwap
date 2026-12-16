@@ -1,0 +1,43 @@
+key,en,ru
+accounts,Accounts,Аккаунты
+settings_tab,⚙  Settings,⚙  Настройки
+settings,Settings,Настройки
+check_all,Check all,Пингануть все
+add,Add,Добавить
+select_account,Select an account,Выберите аккаунт
+check,Check limits,Пингануть
+cancel,Cancel,Отменить
+cancel_hint,Stop the current sign-in or quota check,Остановить текущий вход или проверку лимитов
+edit,Edit,Изменить
+switch,Switch,Переключить
+account,Account,Аккаунт
+email,Email,Электронная почта
+password,Password,Пароль
+totp,2FA key,Ключ 2FA
+back,Back,Назад
+save,Save,Сохранить
+import_csv,Import CSV,Импорт CSV
+minimize,Close to tray,Сворачивать в трей при закрытии
+startup,Start with Windows,Запускать с Windows
+mcp,Enable MCP,Включить MCP
+mcp_hint,Lets Claude and other local MCP clients manage accounts. Takes effect immediately.,Разрешает Claude и другим локальным MCP-клиентам управлять аккаунтами. Действует сразу.
+warn_threshold,Warn on tray switch when the 5-hour limit is below,"Предупреждать при выборе из трея, если остаток за 5 часов ниже"
+warn_access,Tray switch warning threshold,Порог предупреждения при переключении из трея
+warn_hint,Set to 0 to turn off the warning,0 отключает предупреждение
+resume,Resume tasks in Desktop,Продолжать задачи в Desktop
+resume_hint,"After a forced switch, sends “Continue” to the same local chats in ChatGPT Desktop.",После принудительного свапа отправляет «Продолжи» в те же локальные чаты ChatGPT Desktop.
+wait_tasks,Wait for tasks to finish,Ждать завершения задач
+wait_hint,Use “Switch now” in the tray menu to skip the wait.,В трее доступно действие «Переключить сейчас»
+long_tasks,Favor long tasks,Для длинных задач
+long_hint,Ranks accounts by the lower of their two quotas.,При автосвапе учитывает меньший из двух остатков
+backups,Backups,Резервные копии
+backup_password,Backup password,Пароль копии
+confirm_password,Confirm export password,Повторите пароль для экспорта
+restore,Restore from file,Восстановить из файла
+export,Export,Экспортировать
+language,Language,Язык
+check_updates,Check for updates,Проверить обновления
+retry_quota,Resume tasks stopped by a limit,Продолжать задачи после исчерпания лимита
+retry_quota_hint,Applies to chats that hit a usage limit in the last 15 minutes.,"Для чатов, которые упёрлись в лимит за последние 15 минут."
+auto_switch,Auto-switch when either limit falls below,Автосвап если один из лимитов ниже
+auto_threshold,Automatic switch threshold,Порог автосвапа

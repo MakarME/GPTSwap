@@ -1,19 +1,21 @@
+use crate::i18n::local_format;
 use crate::{
     crypto,
+    i18n::{self, Language, tr},
     mcp::{self, Lease, LeaseState, Tool},
     mcp_pipe,
     model::{self, Account, Usage},
     native,
     session::{self, Cancellation},
     store::{self, Preferences},
-    task_resume,
+    task_resume, update,
 };
 use raven::*;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CStr, CString, OsStr, c_char, c_void},
     io,
     mem::MaybeUninit,
@@ -30,6 +32,9 @@ use windows_sys::Win32::{
 
 #[path = "ui_mcp.rs"]
 mod automation;
+#[path = "ui_settings.rs"]
+mod settings;
+use settings::UpdateState;
 
 const MAIN_XML: &str = include_str!("window.xml");
 const LIQUID_INTERVAL: f64 = 1.0 / 30.0;
@@ -40,6 +45,16 @@ struct CellRow {
     active: bool,
 }
 type TableRows = RefCell<Vec<CellRow>>;
+
+fn account_headers() -> [&'static str; 5] {
+    [
+        tr("Account", "Аккаунт"),
+        tr("5 hours", "5 часов"),
+        tr("Week", "Неделя"),
+        tr("Resets", "Сбросы"),
+        tr("Last checked", "Проверено"),
+    ]
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
@@ -54,10 +69,15 @@ enum Action {
     TraySetting,
     StartupSetting,
     SwapWarningSetting,
+    AutoSwitchSetting,
+    AutoThresholdSetting,
     ReopenChatsSetting,
+    RetryQuotaSetting,
     WaitSetting,
     BalanceSetting,
     McpSetting,
+    Language,
+    Update,
     Close,
     ShowWindow,
     ShowAccount(String),
@@ -108,8 +128,14 @@ fn optional_sort_key(value: Option<u64>, descending: bool) -> (bool, u64) {
 }
 
 enum Request {
-    Switch { key: String, force: bool },
-    AutoSwitch { force: bool },
+    Switch {
+        key: String,
+        force: bool,
+        automatic: bool,
+    },
+    AutoSwitch {
+        force: bool,
+    },
     Ping(Vec<String>),
 }
 
@@ -134,10 +160,12 @@ enum Event {
     Snapshot(String, Usage),
     Active(io::Result<(Option<String>, Option<Usage>)>),
     Inactive(String, Expired, io::Result<Usage>),
-    Switched(String, io::Result<session::SwitchOutcome>),
+    Switched(String, bool, io::Result<session::SwitchOutcome>),
     PingResult(String, io::Result<Usage>),
     PingFinished(String),
     Mcp(Value, mpsc::SyncSender<Value>, Instant),
+    UpdateChecked(io::Result<Option<update::Release>>),
+    UpdateReady(update::Release, io::Result<update::Staged>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,6 +185,14 @@ struct Recheck {
     expired: Expired,
     next: Instant,
     note: &'static str,
+}
+
+#[derive(Default)]
+struct AutoSwitchEpisode {
+    source: Option<String>,
+    tried: HashSet<String>,
+    cancelled: bool,
+    running: bool,
 }
 
 struct App {
@@ -183,10 +219,13 @@ struct App {
     callback_tx: Box<mpsc::Sender<Event>>,
     prefs: Preferences,
     tray: Rid,
+    tray_items: [Rid; 5],
     tray_tooltip: String,
     tray_hidden: bool,
     lease: Option<Lease>,
     refresh_finished_at: Option<u64>,
+    update: UpdateState,
+    auto_switch: AutoSwitchEpisode,
 }
 
 fn c(s: &str) -> CString {
@@ -260,13 +299,15 @@ pub fn run(
         Rinit_ex(&settings)
     } == 0
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
+            "Raven could not start Vulkan. Check your graphics driver.",
             "Raven не запустил Vulkan. Проверьте драйвер видеокарты.",
-        ));
+        )));
     }
     unsafe {
         Rtheme_apply(R_THEME_DARK);
     }
+    i18n::init(prefs.language);
     for (role, rgb) in [
         (R_COLOR_WINDOW, 0x121413),
         (R_COLOR_PANEL, 0x1d1e1e),
@@ -316,14 +357,20 @@ pub fn run(
         unsafe {
             Rshutdown();
         }
-        return Err(io::Error::other("Raven не смог построить главное окно."));
+        return Err(io::Error::other(tr(
+            "Raven could not create the main window.",
+            "Raven не смог построить главное окно.",
+        )));
     }
     let table = widget_find(root, "table");
     if table == 0 {
         unsafe {
             Rshutdown();
         }
-        return Err(io::Error::other("Не найдена таблица аккаунтов."));
+        return Err(io::Error::other(tr(
+            "The accounts table is missing.",
+            "Не найдена таблица аккаунтов.",
+        )));
     }
     let (tx, rx) = mpsc::channel();
     for (name, factory) in [
@@ -332,10 +379,15 @@ pub fn run(
         ("tray-setting", || Action::TraySetting),
         ("startup-setting", || Action::StartupSetting),
         ("swap-warning-setting", || Action::SwapWarningSetting),
+        ("auto-switch-setting", || Action::AutoSwitchSetting),
+        ("auto-threshold-setting", || Action::AutoThresholdSetting),
         ("reopen-chats", || Action::ReopenChatsSetting),
+        ("retry-quota", || Action::RetryQuotaSetting),
         ("wait-for-tasks", || Action::WaitSetting),
         ("balance-limits", || Action::BalanceSetting),
         ("mcp-setting", || Action::McpSetting),
+        ("language", || Action::Language),
+        ("update", || Action::Update),
         ("show-window", || Action::ShowWindow),
         ("auto-switch", || Action::AutoSwitch),
         ("force-switch", || Action::ForceSwitch),
@@ -380,15 +432,10 @@ pub fn run(
         Rnotification_set_callback(Some(notification_clicked), events);
         Rtable_set_activated_callback(table, Some(activate), events);
         Rtable_set_sort_callback(table, Some(header_sort), events);
-        for (index, (name, width)) in [
-            ("Аккаунт", 267.),
-            ("5 часов", 135.),
-            ("Неделя", 135.),
-            ("Сбросы", 78.),
-            ("Проверено", 119.),
-        ]
-        .into_iter()
-        .enumerate()
+        for (index, (name, width)) in account_headers()
+            .into_iter()
+            .zip([267., 135., 135., 78., 119.])
+            .enumerate()
         {
             Rtable_add_column(table, c(name).as_ptr(), width);
             if index != 0 {
@@ -421,10 +468,13 @@ pub fn run(
         callback_tx: activate_tx,
         prefs,
         tray: 0,
+        tray_items: [0; 5],
         tray_tooltip: String::new(),
         tray_hidden: false,
         lease: None,
         refresh_finished_at: None,
+        update: UpdateState::Unchecked,
+        auto_switch: AutoSwitchEpisode::default(),
     };
     unsafe {
         Rtable_set_virtual_rows(table, 0, Some(cell_text), app.cells_pointer());
@@ -448,11 +498,17 @@ pub fn run(
         }
     }
     app.status(if restored {
-        "Аккаунты загружены из предыдущей локальной копии."
+        tr(
+            "Accounts restored from the previous local copy.",
+            "Аккаунты загружены из предыдущей локальной копии.",
+        )
     } else if app.accounts.is_empty() {
-        "Добавьте аккаунт или импортируйте CSV."
+        tr(
+            "Add an account or import a CSV.",
+            "Добавьте аккаунт или импортируйте CSV.",
+        )
     } else {
-        "Выберите аккаунт."
+        tr("Select an account.", "Выберите аккаунт.")
     });
     let broker = mcp_pipe::Endpoint::current().and_then(|endpoint| {
         let tx = app.tx.clone();
@@ -466,7 +522,13 @@ pub fn run(
         })
     });
     if broker.is_err() {
-        app.label("settingsStatus", "Локальный MCP-сервер недоступен.");
+        app.label(
+            "settingsStatus",
+            tr(
+                "The local MCP server is unavailable.",
+                "Локальный MCP-сервер недоступен.",
+            ),
+        );
     }
     app.render();
     app.update_tray_tooltip();
@@ -520,6 +582,9 @@ pub fn run(
         while let Ok(event) = rx.try_recv() {
             app.event(event);
             changed = true;
+            if unsafe { Ris_running() } == 0 {
+                break;
+            }
         }
         if unsafe { Ris_running() } == 0 {
             break;
@@ -636,9 +701,12 @@ fn run_ping(
         cancel,
         |account, key| {
             if active.as_deref() == Some(key) {
-                active_usage
-                    .take()
-                    .ok_or_else(|| io::Error::other("Codex не вернул лимиты активного аккаунта."))
+                active_usage.take().ok_or_else(|| {
+                    io::Error::other(tr(
+                        "Codex did not return the active account's limits.",
+                        "Codex не вернул лимиты активного аккаунта.",
+                    ))
+                })
             } else {
                 session::inactive_limits(account, cancel)
             }
@@ -661,7 +729,8 @@ fn check_accounts(
         if cancel.is_cancelled() {
             break;
         }
-        report(Event::Progress(format!(
+        report(Event::Progress(local_format!(
+            "Checking {} of {total} · {}",
             "Проверяю {} из {total} · {}",
             index + 1,
             account.name()
@@ -679,11 +748,17 @@ fn check_accounts(
         report(Event::PingResult(key, result));
     }
     let message = if succeeded + failed < total {
-        format!("Проверка отменена · обновлено {succeeded} из {total}")
+        local_format!(
+            "Check cancelled · updated {succeeded} of {total}",
+            "Проверка отменена · обновлено {succeeded} из {total}"
+        )
     } else if total == 1 {
-        first_error.unwrap_or_else(|| "Лимиты обновлены.".to_owned())
+        first_error.unwrap_or_else(|| tr("Limits updated.", "Лимиты обновлены.").to_owned())
     } else {
-        format!("Обновлено {succeeded} из {total} · ошибок {failed}")
+        local_format!(
+            "Updated {succeeded} of {total} · {failed} failed",
+            "Обновлено {succeeded} из {total} · ошибок {failed}"
+        )
     };
     report(Event::PingFinished(message));
 }
@@ -692,13 +767,21 @@ impl App {
     fn init_settings(&self, error: Option<String>) {
         self.set_checked("minimizeToTray", self.prefs.minimize_to_tray);
         self.set_checked("reopenChats", self.prefs.reopen_interrupted_chats);
+        self.set_checked("retryQuotaChats", self.prefs.retry_quota_chats);
         self.set_checked("waitForTasks", self.prefs.wait_for_tasks);
         self.set_checked("balanceLimits", self.prefs.balance_limits);
         self.set_checked("mcpEnabled", self.prefs.mcp_enabled);
+        self.set_checked("autoSwitch", self.prefs.auto_switch);
+        self.refresh_language_choices();
+        self.render_update();
         unsafe {
             Rspin_box_set_value(
                 self.widget("swapWarning"),
                 f64::from(self.prefs.swap_warning_percent.min(100)),
+            );
+            Rspin_box_set_value(
+                self.widget("autoThreshold"),
+                f64::from(self.prefs.auto_switch_percent.clamp(1, 100)),
             );
         }
         let startup = native::starts_with_windows();
@@ -745,19 +828,23 @@ impl App {
         unsafe {
             self.tray = Rtray_create();
             if self.tray == 0 {
-                return Err(io::Error::other("Не удалось добавить значок в трей."));
+                return Err(io::Error::other(tr(
+                    "Could not add the tray icon.",
+                    "Не удалось добавить значок в трей.",
+                )));
             }
             let menu = Rwidget_create(R_WIDGET_MENU);
-            let open = Rmenu_add_item(menu, c("Открыть GPTSwap").as_ptr());
-            let swap = Rmenu_add_item(menu, c("Переключить на лучший аккаунт").as_ptr());
-            let force = Rmenu_add_item(menu, c("Переключить сейчас").as_ptr());
-            let release = Rmenu_add_item(menu, c("Снять бронь MCP").as_ptr());
-            let exit = Rmenu_add_item(menu, c("Выход").as_ptr());
-            Rwidget_set_action(open, c("show-window").as_ptr());
-            Rwidget_set_action(swap, c("auto-switch").as_ptr());
-            Rwidget_set_action(force, c("force-switch").as_ptr());
-            Rwidget_set_action(release, c("release-mcp-lease").as_ptr());
-            Rwidget_set_action(exit, c("exit-app").as_ptr());
+            for (item, action) in self.tray_items.iter_mut().zip([
+                "show-window",
+                "auto-switch",
+                "force-switch",
+                "release-mcp-lease",
+                "exit-app",
+            ]) {
+                *item = Rmenu_add_item(menu, c" ".as_ptr());
+                Rwidget_set_action(*item, c(action).as_ptr());
+            }
+            self.refresh_tray_menu();
             Rtray_set_menu(self.tray, menu);
             Rtray_set_tooltip(self.tray, c("GPTSwap").as_ptr());
             Rtray_set_clicked_callback(
@@ -768,6 +855,21 @@ impl App {
             Rtray_set_icon(self.tray, ICON_RGBA.as_ptr(), ICON_SIDE, ICON_SIDE);
         }
         Ok(())
+    }
+
+    fn refresh_tray_menu(&self) {
+        if self.tray == 0 {
+            return;
+        }
+        for (item, label) in self.tray_items.into_iter().zip([
+            tr("Open GPTSwap", "Открыть GPTSwap"),
+            tr("Switch to best account", "Переключить на лучший аккаунт"),
+            tr("Switch now", "Переключить сейчас"),
+            tr("Release MCP reservation", "Снять бронь MCP"),
+            tr("Exit", "Выход"),
+        ]) {
+            unsafe { Rmenu_item_set_text(item, c(label).as_ptr()) };
+        }
     }
 
     fn update_tray_tooltip(&mut self) {
@@ -793,18 +895,25 @@ impl App {
             .flat_map(Usage::reset_times)
             .filter(|&at| at > now)
             .min();
-        let mut tooltip = format!("GPTSwap · доступно {available} из {}", self.accounts.len());
+        let mut tooltip = local_format!(
+            "GPTSwap · {available} of {} available",
+            "GPTSwap · доступно {available} из {}",
+            self.accounts.len()
+        );
         if let Some((account, _)) = self.best_for_swap(now) {
             let name: String = account.name().chars().take(24).collect();
-            tooltip.push_str(&format!("\nСледующий: {name}"));
+            tooltip.push_str(&local_format!("\nNext: {name}", "\nСледующий: {name}"));
         }
         if let Some(at) = reset {
             let delta = if at - now < 60 {
-                "< 1 мин".into()
+                tr("< 1 min", "< 1 мин").into()
             } else {
                 model::countdown(at - now)
             };
-            tooltip.push_str(&format!("\nСброс через {delta}"));
+            tooltip.push_str(&local_format!(
+                "\nResets in {delta}",
+                "\nСброс через {delta}"
+            ));
         }
         if tooltip != self.tray_tooltip {
             unsafe { Rtray_set_tooltip(self.tray, c(&tooltip).as_ptr()) };
@@ -994,9 +1103,9 @@ impl App {
                 usage.map_or("—".to_owned(), |u| {
                     let age = now.saturating_sub(u.checked_at);
                     if age < 60 {
-                        "Только что".to_owned()
+                        tr("Just now", "Только что").to_owned()
                     } else {
-                        format!("{} назад", model::countdown(age))
+                        local_format!("{} ago", "{} назад", model::countdown(age))
                     }
                 })
             };
@@ -1193,27 +1302,38 @@ impl App {
         });
     }
 
-    fn start_switch(&mut self, account: Account) {
+    fn start_switch(&mut self, account: Account, automatic: bool) {
+        self.auto_switch.running = automatic;
         let key = account.key();
         let reopen_interrupted_chats = self.prefs.reopen_interrupted_chats;
-        self.status(&format!("Вход в {}…", account.name()));
+        let retry_quota_chats = self.prefs.retry_quota_chats;
+        self.status(&local_format!(
+            "Signing in to {}…",
+            "Вход в {}…",
+            account.name()
+        ));
         self.start(Job::Switch, move |cancel, tx| {
             let result = session::switch(
                 &account,
                 &cancel,
                 reopen_interrupted_chats,
+                retry_quota_chats,
+                !automatic,
                 &|message| post(&tx, Event::Progress(message.to_owned())),
                 &|usage| post(&tx, Event::Snapshot(key.clone(), usage)),
             );
-            post(&tx, Event::Switched(key, result));
+            post(&tx, Event::Switched(key, automatic, result));
         });
     }
 
     fn start_auto_switch(&mut self, now: u64) {
         let Some((account, remaining)) = self.best_for_swap(now) else {
-            let message = "Нет другого аккаунта с доступными подтверждёнными лимитами.";
+            let message = tr(
+                "No other accounts have verified quota available.",
+                "Нет другого аккаунта с доступными подтверждёнными лимитами.",
+            );
             self.status(message);
-            self.notify(None, "Автосвап", message);
+            self.notify(None, tr("Tray switch", "Автосвап"), message);
             return;
         };
         let account = account.clone();
@@ -1226,19 +1346,32 @@ impl App {
                 .filter(|&at| at > now)
                 .min();
             let next_reset = next_reset.map_or_else(
-                || "Время ближайшего сброса неизвестно.".to_owned(),
-                |at| format!("Ближайший сброс через {}.", model::countdown(at - now)),
+                || {
+                    tr(
+                        "Next reset time is unknown.",
+                        "Время ближайшего сброса неизвестно.",
+                    )
+                    .to_owned()
+                },
+                |at| {
+                    local_format!(
+                        "Next reset in {}.",
+                        "Ближайший сброс через {}.",
+                        model::countdown(at - now)
+                    )
+                },
             );
             self.notify(
                 Some(&account.key()),
-                "Автосвап · мало лимита",
-                &format!(
+                tr("Tray switch · low quota", "Автосвап · мало лимита"),
+                &local_format!(
+                    "{} · {remaining}% of the 5-hour limit left. {next_reset}",
                     "{} · осталось {remaining}% за 5 часов. {next_reset}",
                     account.name()
                 ),
             );
         }
-        self.start_switch(account);
+        self.start_switch(account, false);
     }
 
     fn prepare_queued_switch(&mut self, now: Instant) -> bool {
@@ -1248,8 +1381,16 @@ impl App {
         if self.prefs.wait_for_tasks && self.queued.as_ref().is_some_and(Request::waits_for_tasks) {
             let message = match task_resume::active() {
                 Ok(tasks) if tasks.is_empty() => return true,
-                Ok(tasks) => format!("Жду завершения задач Codex · выполняется {}", tasks.len()),
-                Err(_) => "Состояние задач недоступно · в трее есть «Переключить сейчас»".into(),
+                Ok(tasks) => local_format!(
+                    "Waiting for {} Codex tasks",
+                    "Жду завершения задач Codex · выполняется {}",
+                    tasks.len()
+                ),
+                Err(_) => tr(
+                    "Task status unavailable. Use “Switch now” in the tray.",
+                    "Состояние задач недоступно · в трее есть «Переключить сейчас»",
+                )
+                .into(),
             };
             self.retry_switch_at = now + Duration::from_secs(5);
             if let Some(lease) = self
@@ -1262,6 +1403,89 @@ impl App {
             self.status(&message);
             return false;
         }
+        true
+    }
+
+    fn active_low_limit(&self, now: u64) -> Option<u8> {
+        let active = self.active.as_deref().filter(|_| self.active_checked)?;
+        let usage = self
+            .accounts
+            .iter()
+            .find(|a| a.key() == active)?
+            .usage
+            .as_ref()?;
+        model::low_limit(usage, now, self.prefs.auto_switch_percent.clamp(1, 100))
+    }
+
+    fn can_auto_switch_to(&self, account: &Account, now: u64) -> bool {
+        self.prefs.auto_switch
+            && !self.mcp_reserved()
+            && self.auto_switch.source == self.active
+            && Some(account.key().as_str()) != self.active.as_deref()
+            && self
+                .active_low_limit(now)
+                .is_some_and(|low| model::better_quota(account.usage.as_ref(), now, low).is_some())
+    }
+
+    fn queue_threshold_switch(&mut self, now: u64) -> bool {
+        if !self.prefs.auto_switch
+            || self.mcp_reserved()
+            || matches!(
+                self.update,
+                UpdateState::Downloading | UpdateState::Restarting
+            )
+        {
+            return false;
+        }
+        if self.auto_switch.source != self.active {
+            self.auto_switch = AutoSwitchEpisode {
+                source: self.active.clone(),
+                ..AutoSwitchEpisode::default()
+            };
+        }
+        let Some(low) = self.active_low_limit(now) else {
+            if self
+                .active
+                .as_ref()
+                .and_then(|key| self.accounts.iter().find(|a| a.key() == *key))
+                .and_then(|a| a.usage.as_ref())
+                .and_then(|usage| usage.available(now))
+                .is_some_and(|(five, week)| five.min(week) >= self.prefs.auto_switch_percent)
+            {
+                self.auto_switch.tried.clear();
+                self.auto_switch.cancelled = false;
+            }
+            return false;
+        };
+        if self.auto_switch.cancelled {
+            return false;
+        }
+        let Some(key) = self
+            .accounts
+            .iter()
+            .filter_map(|account| {
+                let key = account.key();
+                if Some(key.as_str()) == self.active.as_deref()
+                    || self.auto_switch.tried.contains(&key)
+                {
+                    return None;
+                }
+                model::better_quota(account.usage.as_ref(), now, low).map(|score| (score, key))
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, key)| key)
+        else {
+            return false;
+        };
+        self.auto_switch.tried.insert(key.clone());
+        self.enqueue(
+            Request::Switch {
+                key,
+                force: false,
+                automatic: true,
+            },
+            tr("Preparing automatic switch…", "Готовлю автосвап…"),
+        );
         true
     }
 
@@ -1287,12 +1511,16 @@ impl App {
             && let Some(request) = self.queued.take()
         {
             match request {
-                Request::Switch { key, .. } => {
+                Request::Switch { key, automatic, .. } => {
                     if let Some(account) = self.accounts.iter().find(|a| a.key() == key).cloned() {
+                        if automatic && !self.can_auto_switch_to(&account, now) {
+                            self.auto_switch.tried.remove(&key);
+                            return;
+                        }
                         if let Some(lease) = self.lease.as_mut().filter(|lease| lease.key == key) {
                             lease.state = LeaseState::Switching;
                         }
-                        self.start_switch(account);
+                        self.start_switch(account, automatic);
                     } else if let Some(lease) = self.lease.as_mut().filter(|lease| lease.key == key)
                     {
                         lease.state = LeaseState::Failed;
@@ -1323,6 +1551,9 @@ impl App {
         }
         if timer >= self.next_active {
             self.refresh_active();
+            return;
+        }
+        if self.queued.is_none() && self.queue_threshold_switch(now) {
             return;
         }
         for account in &self.accounts {
@@ -1363,14 +1594,30 @@ impl App {
             }
             let notification = (background
                 && usage.recovered_from(account.usage.as_ref(), model::now()))
-            .then(|| format!("{} · снова можно работать в Codex.", account.name()));
+            .then(|| {
+                local_format!(
+                    "{} · Codex quota is available again.",
+                    "{} · снова можно работать в Codex.",
+                    account.name()
+                )
+            });
             account.usage = Some(usage);
             self.retries.remove(key);
             if let Err(error) = store::save(&self.dir, &self.accounts, false) {
-                self.status(&format!("Не удалось сохранить лимиты. {error}"));
+                self.status(&local_format!(
+                    "Could not save quota data. {error}",
+                    "Не удалось сохранить лимиты. {error}"
+                ));
             }
             if let Some(body) = notification {
-                self.notify(Some(key), "Лимит на 5 часов снова доступен", &body);
+                self.notify(
+                    Some(key),
+                    tr(
+                        "5-hour quota is available again",
+                        "Лимит на 5 часов снова доступен",
+                    ),
+                    &body,
+                );
             }
         }
     }
@@ -1385,9 +1632,9 @@ impl App {
                         LeaseState::Switching | LeaseState::Verification
                     )
                 {
-                    if message.starts_with("Введите номер телефона") {
+                    if session::PHONE_REQUIRED.contains(&message.as_str()) {
                         lease.state = LeaseState::Verification;
-                    } else if message.starts_with("Обновляю лимиты") {
+                    } else if session::CHECKING_LIMITS.contains(&message.as_str()) {
                         lease.state = LeaseState::Switching;
                     }
                 }
@@ -1404,9 +1651,9 @@ impl App {
                         .and_then(|a| a.usage.as_ref())
                         .map_or([None; 2], |u| u.expired(model::now()));
                     let (seconds, note) = if error.kind() == io::ErrorKind::PermissionDenied {
-                        (1800, "Вход ограничен")
+                        (1800, tr("Sign-in blocked", "Вход ограничен"))
                     } else {
-                        (300, "Ошибка проверки")
+                        (300, tr("Check failed", "Ошибка проверки"))
                     };
                     self.retries.insert(
                         key,
@@ -1453,10 +1700,10 @@ impl App {
                         (300, "")
                     }
                     Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                        (1800, "Вход ограничен")
+                        (1800, tr("Sign-in blocked", "Вход ограничен"))
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => (15, ""),
-                    Err(_) => (300, "Повтор позже"),
+                    Err(_) => (300, tr("Retry later", "Повтор позже")),
                 };
                 self.retries.insert(
                     key,
@@ -1467,7 +1714,8 @@ impl App {
                     },
                 );
             }
-            Event::Switched(key, result) => {
+            Event::Switched(key, automatic, result) => {
+                self.auto_switch.running = false;
                 self.finish();
                 self.next_active = Instant::now();
                 let managed = self.lease.as_ref().is_some_and(|lease| lease.key == key);
@@ -1478,6 +1726,18 @@ impl App {
                 match result {
                     Ok(outcome) => {
                         self.retries.remove(&key);
+                        if automatic
+                            && let Some(account) = self.accounts.iter().find(|a| a.key() == key)
+                        {
+                            self.notify(
+                                Some(&key),
+                                tr(
+                                    "Account switched automatically",
+                                    "Аккаунт переключён автоматически",
+                                ),
+                                account.name(),
+                            );
+                        }
                         if let Some(continuation) = outcome.reopened {
                             let (message, needs_attention) = match continuation {
                                 session::ChatContinuation::Checked {
@@ -1486,40 +1746,65 @@ impl App {
                                     started,
                                     total,
                                 } => (
-                                    format!(
+                                    local_format!(
+                                        "Opened {opened}/{total} · {} in queue · {started} started",
                                         "Открыто {opened}/{total} · «Продолжи» в очереди {} · запущено {started}",
                                         queued - started
                                     ),
                                     started < total,
                                 ),
                                 session::ChatContinuation::Unavailable => (
-                                    "Свап выполнен · не удалось проверить активные задачи".into(),
+                                    tr(
+                                        "Account switched. Could not check the running tasks.",
+                                        "Свап выполнен · не удалось проверить активные задачи",
+                                    )
+                                    .into(),
                                     true,
                                 ),
                             };
                             self.status(&message);
                             if needs_attention {
-                                self.notify(Some(&key), "Прерванные чаты", &message);
+                                self.notify(
+                                    Some(&key),
+                                    tr("Interrupted chats", "Прерванные чаты"),
+                                    &message,
+                                );
                             }
                         } else {
                             self.status(if outcome.checked {
-                                "ChatGPT Desktop открыт · лимиты обновлены"
+                                tr(
+                                    "ChatGPT Desktop open · limits updated",
+                                    "ChatGPT Desktop открыт · лимиты обновлены",
+                                )
                             } else {
-                                "ChatGPT Desktop открыт · перепроверю лимиты в фоне"
+                                tr(
+                                    "ChatGPT Desktop open · checking limits in the background",
+                                    "ChatGPT Desktop открыт · перепроверю лимиты в фоне",
+                                )
                             });
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        self.status("Вход отменён.")
+                        self.status(tr("Sign-in cancelled.", "Вход отменён."))
                     }
                     Err(error) => {
                         let message = error.to_string();
                         self.status(&message);
-                        if !managed {
+                        if automatic {
+                            self.notify(
+                                Some(&key),
+                                tr("Automatic switch failed", "Не удалось выполнить автосвап"),
+                                &message,
+                            );
+                        } else if !managed {
                             unsafe {
                                 Rmessage_box(
                                     self.root,
-                                    c("Не удалось завершить переключение").as_ptr(),
+                                    c(tr(
+                                        "Could not switch accounts",
+                                        "Не удалось завершить переключение",
+                                    ))
+                                    .as_ptr(),
                                     c(&message).as_ptr(),
                                     R_MESSAGE_OK,
                                 );
@@ -1533,6 +1818,8 @@ impl App {
                     let _ = reply.send(self.mcp_request(request));
                 }
             }
+            Event::UpdateChecked(result) => self.update_checked(result),
+            Event::UpdateReady(release, result) => self.update_ready(release, result),
         }
     }
 
@@ -1542,28 +1829,47 @@ impl App {
                 let result = self.release_lease();
                 if result["ok"] != true {
                     self.status(if result["code"] == "switch_committed" {
-                        "Перезапуск уже начался. Снимите бронь после переключения."
+                        tr(
+                            "Restart in progress. Release the reservation after switching.",
+                            "Перезапуск уже начался. Снимите бронь после переключения.",
+                        )
                     } else {
-                        "Активной брони MCP нет."
+                        tr("No active MCP reservation.", "Активной брони MCP нет.")
                     });
                 }
             }
             Action::Switch | Action::AutoSwitch if self.mcp_reserved() => {
-                self.status("Desktop зарезервирован через MCP. Бронь можно снять в трее.");
+                self.status(tr(
+                    "Desktop has an MCP reservation. Release it from the tray.",
+                    "Desktop зарезервирован через MCP. Бронь можно снять в трее.",
+                ));
             }
             Action::ForceSwitch
                 if self.mcp_reserved()
                     && !matches!(self.queued, Some(Request::Switch { force: false, .. })) =>
             {
-                self.status("Desktop зарезервирован через MCP. Бронь можно снять в трее.");
+                self.status(tr(
+                    "Desktop has an MCP reservation. Release it from the tray.",
+                    "Desktop зарезервирован через MCP. Бронь можно снять в трее.",
+                ));
             }
             Action::Save | Action::Restore | Action::Import | Action::Edit | Action::Add
                 if self.mcp_reserved() =>
             {
-                self.status("Снимите бронь MCP перед изменением аккаунтов.");
+                self.status(tr(
+                    "Release the MCP reservation before editing accounts.",
+                    "Снимите бронь MCP перед изменением аккаунтов.",
+                ));
             }
             Action::Accounts => self.pane(Pane::Accounts),
-            Action::Settings => self.pane(Pane::Settings),
+            Action::Settings => {
+                self.pane(Pane::Settings);
+                if matches!(self.update, UpdateState::Unchecked) {
+                    self.update_action();
+                }
+            }
+            Action::Language => self.choose_language(),
+            Action::Update => self.update_action(),
             Action::TraySetting => {
                 let enabled = self.checked("minimizeToTray");
                 if enabled == self.prefs.minimize_to_tray {
@@ -1621,10 +1927,23 @@ impl App {
                     }
                 }
             }
+            Action::AutoSwitchSetting => {
+                let old = self.prefs.auto_switch;
+                self.save_task_setting("autoSwitch", old, |p, value| p.auto_switch = value);
+                if old != self.prefs.auto_switch {
+                    self.reset_threshold_switch();
+                }
+            }
+            Action::AutoThresholdSetting => self.save_auto_threshold(),
             Action::ReopenChatsSetting => self.save_task_setting(
                 "reopenChats",
                 self.prefs.reopen_interrupted_chats,
                 |p, enabled| p.reopen_interrupted_chats = enabled,
+            ),
+            Action::RetryQuotaSetting => self.save_task_setting(
+                "retryQuotaChats",
+                self.prefs.retry_quota_chats,
+                |p, enabled| p.retry_quota_chats = enabled,
             ),
             Action::WaitSetting => {
                 self.save_task_setting("waitForTasks", self.prefs.wait_for_tasks, |p, enabled| {
@@ -1648,9 +1967,9 @@ impl App {
                     self.label(
                         "settingsStatus",
                         if self.prefs.mcp_enabled {
-                            "MCP включён."
+                            tr("MCP enabled.", "MCP включён.")
                         } else {
-                            "MCP выключен."
+                            tr("MCP disabled.", "MCP выключен.")
                         },
                     );
                 }
@@ -1677,7 +1996,10 @@ impl App {
                     match store::import_csv(&path).and_then(|accounts| self.import(accounts)) {
                         Ok(count) => {
                             self.pane(Pane::Accounts);
-                            self.status(&format!("Импортировано аккаунтов: {count}"));
+                            self.status(&local_format!(
+                                "Accounts imported: {count}",
+                                "Импортировано аккаунтов: {count}"
+                            ));
                         }
                         Err(error) => self.label("settingsStatus", &error.to_string()),
                     }
@@ -1691,8 +2013,12 @@ impl App {
                 }
                 if let Some(key) = self.selected_key() {
                     self.enqueue(
-                        Request::Switch { key, force: false },
-                        "Готовлю переключение…",
+                        Request::Switch {
+                            key,
+                            force: false,
+                            automatic: false,
+                        },
+                        tr("Preparing to switch…", "Готовлю переключение…"),
                     );
                 }
             }
@@ -1709,13 +2035,29 @@ impl App {
                     if let Some(job) = &self.job {
                         job.cancel.request();
                     }
-                    self.status("Готовлю принудительное переключение…");
+                    self.status(tr(
+                        "Preparing to force-switch…",
+                        "Готовлю принудительное переключение…",
+                    ));
                 } else if self.interactive() {
-                    self.notify(None, "Автосвап", "Дождитесь завершения текущей операции.");
+                    self.notify(
+                        None,
+                        tr("Tray switch", "Автосвап"),
+                        tr(
+                            "Wait for the current operation to finish.",
+                            "Дождитесь завершения текущей операции.",
+                        ),
+                    );
                 } else if self.accounts.is_empty() {
                     self.start_auto_switch(model::now());
                 } else {
-                    self.enqueue(Request::AutoSwitch { force }, "Выбираю аккаунт по лимитам…");
+                    self.enqueue(
+                        Request::AutoSwitch { force },
+                        tr(
+                            "Choosing an account by quota…",
+                            "Выбираю аккаунт по лимитам…",
+                        ),
+                    );
                 }
             }
             Action::Ping(all) => {
@@ -1728,10 +2070,24 @@ impl App {
                     self.selected_key().into_iter().collect()
                 };
                 if !keys.is_empty() {
-                    self.enqueue(Request::Ping(keys), "Готовлю проверку лимитов…");
+                    self.enqueue(
+                        Request::Ping(keys),
+                        tr("Preparing to check limits…", "Готовлю проверку лимитов…"),
+                    );
                 }
             }
             Action::Cancel => {
+                if self.auto_switch.running
+                    || matches!(
+                        self.queued,
+                        Some(Request::Switch {
+                            automatic: true,
+                            ..
+                        })
+                    )
+                {
+                    self.auto_switch.cancelled = true;
+                }
                 if self.lease.as_ref().is_some_and(|lease| {
                     matches!(
                         lease.state,
@@ -1747,12 +2103,12 @@ impl App {
                     && job.cancel.request()
                 {
                     self.status(if job.kind == Job::Ping {
-                        "Отменяю проверку…"
+                        tr("Cancelling the check…", "Отменяю проверку…")
                     } else {
-                        "Отменяю вход…"
+                        tr("Cancelling sign-in…", "Отменяю вход…")
                     });
                 } else if queued.is_some() {
-                    self.status("Отменено.");
+                    self.status(tr("Cancelled.", "Отменено."));
                 }
             }
         }
@@ -1769,9 +2125,9 @@ impl App {
         self.label(
             "editTitle",
             if self.editing.is_some() {
-                "Изменить аккаунт"
+                tr("Edit account", "Изменить аккаунт")
             } else {
-                "Новый аккаунт"
+                tr("New account", "Новый аккаунт")
             },
         );
         self.label("editStatus", "");
@@ -1798,7 +2154,10 @@ impl App {
                 .iter()
                 .any(|a| a.key() == key && Some(&key) != self.editing.as_ref())
             {
-                return Err(io::Error::other("Этот адрес уже есть в списке."));
+                return Err(io::Error::other(tr(
+                    "This email is already in the list.",
+                    "Этот адрес уже есть в списке.",
+                )));
             }
             let mut accounts = self.accounts.clone();
             if let Some(old) = accounts
@@ -1823,7 +2182,7 @@ impl App {
         match result {
             Ok(()) => {
                 self.pane(Pane::Accounts);
-                self.status("Аккаунт сохранён.");
+                self.status(tr("Account saved.", "Аккаунт сохранён."));
             }
             Err(e) => self.label("editStatus", &e.to_string()),
         }
@@ -1845,16 +2204,16 @@ impl App {
 
     fn file_dialog(&self, save: bool, backup: bool) -> Option<PathBuf> {
         let title = c(if save {
-            "Сохранить копию"
+            tr("Save backup", "Сохранить копию")
         } else if backup {
-            "Открыть резервную копию"
+            tr("Open backup", "Открыть резервную копию")
         } else {
-            "Импорт CSV"
+            tr("Import CSV", "Импорт CSV")
         });
         let name = c(if backup {
-            "Копии GPTSwap"
+            tr("GPTSwap backups", "Копии GPTSwap")
         } else {
-            "Таблицы CSV"
+            tr("CSV files", "Таблицы CSV")
         });
         let pattern = c(if backup { "*.gptsbackup" } else { "*.csv" });
         let filename = c("GPTSwap.gptsbackup");
@@ -1892,9 +2251,12 @@ impl App {
             self.label(
                 "settingsStatus",
                 if export {
-                    "Укажите и повторите пароль длиной от 12 символов."
+                    tr(
+                        "Enter and confirm a password of at least 12 characters.",
+                        "Укажите и повторите пароль длиной от 12 символов.",
+                    )
                 } else {
-                    "Введите пароль копии."
+                    tr("Enter the backup password.", "Введите пароль копии.")
                 },
             );
             return;
@@ -1904,11 +2266,16 @@ impl App {
         };
         let result = if export {
             store::export(&path, &self.accounts, &password)
-                .map(|()| "Резервная копия сохранена.".to_owned())
+                .map(|()| tr("Backup saved.", "Резервная копия сохранена.").to_owned())
         } else {
             store::restore(&path, &password)
                 .and_then(|accounts| self.import(accounts))
-                .map(|count| format!("Восстановлено аккаунтов: {count}"))
+                .map(|count| {
+                    local_format!(
+                        "Accounts restored: {count}",
+                        "Восстановлено аккаунтов: {count}"
+                    )
+                })
         };
         match result {
             Ok(message) => {
@@ -1980,7 +2347,7 @@ mod tests {
                 ("available@example.test".into(), true)
             ]
         );
-        assert_eq!(message, "Обновлено 1 из 2 · ошибок 1");
+        assert_eq!(message, "Updated 1 of 2 · 1 failed");
     }
 
     #[test]
@@ -2003,6 +2370,6 @@ mod tests {
             },
         );
         assert_eq!(checked, 1);
-        assert_eq!(message, "Проверка отменена · обновлено 1 из 2");
+        assert_eq!(message, "Check cancelled · updated 1 of 2");
     }
 }

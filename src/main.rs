@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod crypto;
+mod i18n;
 mod mcp;
 mod mcp_pipe;
 mod model;
@@ -9,6 +10,7 @@ mod session;
 mod store;
 mod task_resume;
 mod ui;
+mod update;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();

@@ -1,3 +1,5 @@
+use crate::i18n::local_format;
+use crate::i18n::tr;
 use crate::{
     crypto,
     model::{self, Account, Usage},
@@ -20,7 +22,11 @@ use std::{
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const LOGIN_SCRIPT: &str = include_str!("../login.js");
-const CANCELLED: &str = "Вход отменён.";
+pub const PHONE_REQUIRED: [&str; 2] = [
+    "Enter a phone number and confirm the SMS code.",
+    "Введите номер телефона и подтвердите код из SMS.",
+];
+pub const CHECKING_LIMITS: [&str; 2] = ["Checking limits…", "Обновляю лимиты…"];
 
 #[derive(Default)]
 pub struct Cancellation(AtomicU8);
@@ -51,7 +57,10 @@ impl Cancellation {
 
     fn check(&self) -> io::Result<()> {
         if self.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                tr("Sign-in cancelled.", "Вход отменён."),
+            ));
         }
         Ok(())
     }
@@ -65,7 +74,12 @@ impl Cancellation {
                 Ordering::Relaxed,
             )
             .map(|_| ())
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, CANCELLED))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    tr("Sign-in cancelled.", "Вход отменён."),
+                )
+            })
     }
 }
 
@@ -144,23 +158,35 @@ impl Wire {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(io::Error::other(format!("Нет ответа на {method}.")));
+                return Err(io::Error::other(local_format!(
+                    "No response to {method}.",
+                    "Нет ответа на {method}."
+                )));
             }
             match self.rx.recv_timeout(remaining) {
                 Ok(reply) => {
                     self.observe(&reply);
                     if reply["id"] == id {
                         if reply.get("error").is_some() {
-                            return Err(io::Error::other(format!("Ошибка запроса {method}.")));
+                            return Err(io::Error::other(local_format!(
+                                "Request {method} failed.",
+                                "Ошибка запроса {method}."
+                            )));
                         }
                         return Ok(reply["result"].clone());
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(io::Error::other(format!("Нет ответа на {method}.")));
+                    return Err(io::Error::other(local_format!(
+                        "No response to {method}.",
+                        "Нет ответа на {method}."
+                    )));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("Сеанс связи завершился."));
+                    return Err(io::Error::other(tr(
+                        "The connection closed.",
+                        "Сеанс связи завершился.",
+                    )));
                 }
             }
         }
@@ -205,7 +231,7 @@ impl Server {
         };
         server.call(
             "initialize",
-            json!({"clientInfo": {"name": "gptswap", "title": "GPTSwap", "version": "1.0.0"}}),
+            json!({"clientInfo": {"name": "gptswap", "title": "GPTSwap", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
         server
             .wire
@@ -219,9 +245,10 @@ impl Server {
                 .and_then(Value::as_str)
                 != Some("ephemeral")
         {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
+                "Codex did not confirm an isolated background session.",
                 "Codex не подтвердил изоляцию фонового сеанса.",
-            ));
+            )));
         }
         Ok(server)
     }
@@ -245,8 +272,12 @@ impl Server {
 
     fn limits(&mut self) -> io::Result<Usage> {
         let reply = self.call("account/rateLimits/read", Value::Null)?;
-        Usage::from_rpc(&reply, model::now())
-            .ok_or_else(|| io::Error::other("Codex не вернул лимиты."))
+        Usage::from_rpc(&reply, model::now()).ok_or_else(|| {
+            io::Error::other(tr(
+                "Codex did not return quota details.",
+                "Codex не вернул лимиты.",
+            ))
+        })
     }
 }
 impl Drop for Server {
@@ -280,7 +311,12 @@ impl Browser {
                 ));
                 fs::create_dir(&path).ok().map(|()| path)
             })
-            .ok_or_else(|| io::Error::other("Не удалось создать временную папку Edge."))?;
+            .ok_or_else(|| {
+                io::Error::other(tr(
+                    "Could not create a temporary Edge folder.",
+                    "Не удалось создать временную папку Edge.",
+                ))
+            })?;
         let started =
             native::edge_path().and_then(|edge| native::EdgeProcess::start(&edge, &cache));
         let (process, read, write) = match started {
@@ -318,7 +354,9 @@ impl Browser {
                 Duration::from_secs(6),
             )?["targetId"]
                 .as_str()
-                .ok_or_else(|| io::Error::other("Edge не открыл вкладку."))?
+                .ok_or_else(|| {
+                    io::Error::other(tr("Edge did not open a tab.", "Edge не открыл вкладку."))
+                })?
                 .to_owned(),
         };
         browser.session = browser.wire.call(
@@ -328,7 +366,12 @@ impl Browser {
             Duration::from_secs(6),
         )?["sessionId"]
             .as_str()
-            .ok_or_else(|| io::Error::other("Не удалось открыть сеанс Edge."))?
+            .ok_or_else(|| {
+                io::Error::other(tr(
+                    "Could not start an Edge session.",
+                    "Не удалось открыть сеанс Edge.",
+                ))
+            })?
             .to_owned();
         for _ in 0..10 {
             if native::edge_visibility(browser.process.pid, false) {
@@ -409,7 +452,10 @@ fn browser_login(
             return if success {
                 Ok(())
             } else {
-                Err(io::Error::other("OpenAI отклонил вход."))
+                Err(io::Error::other(tr(
+                    "OpenAI rejected the sign-in.",
+                    "OpenAI отклонил вход.",
+                )))
             };
         }
         let state = match browser.inspect("inspect", Some(&account.email)) {
@@ -427,19 +473,28 @@ fn browser_login(
             let Some(report) = report else {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "OpenAI запросил номер телефона.",
+                    tr(
+                        "OpenAI requested phone verification.",
+                        "OpenAI запросил номер телефона.",
+                    ),
                 ));
             };
             if !native::edge_visibility(browser.process.pid, true) {
-                return Err(io::Error::other("Не удалось показать окно ввода телефона."));
+                return Err(io::Error::other(tr(
+                    "Could not show the phone verification window.",
+                    "Не удалось показать окно ввода телефона.",
+                )));
             }
-            report("Введите номер телефона и подтвердите код из SMS.");
+            report(tr(PHONE_REQUIRED[0], PHONE_REQUIRED[1]));
             phone_open = true;
             deadline = Instant::now() + Duration::from_secs(900);
         } else if stage == "challenge" {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "OpenAI остановил вход на проверке безопасности.",
+                tr(
+                    "An OpenAI security check stopped the sign-in.",
+                    "OpenAI остановил вход на проверке безопасности.",
+                ),
             ));
         } else if matches!(
             stage,
@@ -450,7 +505,10 @@ fn browser_login(
             let value = match stage {
                 "email" | "chooseAccount" => Some(account.email.as_str()),
                 "password" if account.password.is_empty() => {
-                    return Err(io::Error::other("У аккаунта не указан пароль."));
+                    return Err(io::Error::other(tr(
+                        "The account has no password.",
+                        "У аккаунта не указан пароль.",
+                    )));
                 }
                 "password" => Some(account.password.as_str()),
                 "totp" if model::now() % 30 > 27 => {
@@ -473,18 +531,27 @@ fn browser_login(
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "Не удалось заполнить форму входа OpenAI.",
+                    tr(
+                        "Could not fill in the OpenAI sign-in form.",
+                        "Не удалось заполнить форму входа OpenAI.",
+                    ),
                 ));
             }
         } else if stage == "manual" && !phone_open && progress.elapsed() > Duration::from_secs(5) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "OpenAI запросил дополнительную проверку.",
+                tr(
+                    "OpenAI requested extra verification.",
+                    "OpenAI запросил дополнительную проверку.",
+                ),
             ));
         }
         thread::sleep(Duration::from_millis(550));
     }
-    Err(io::Error::other("Время ожидания входа истекло."))
+    Err(io::Error::other(tr(
+        "Sign-in timed out.",
+        "Время ожидания входа истекло.",
+    )))
 }
 
 fn authenticate(
@@ -498,19 +565,28 @@ fn authenticate(
         "account/login/start",
         json!({"type":"chatgpt","appBrand":"chatgpt"}),
     )?;
-    let id = response["loginId"]
-        .as_str()
-        .ok_or_else(|| io::Error::other("Codex не создал сеанс входа."))?;
+    let id = response["loginId"].as_str().ok_or_else(|| {
+        io::Error::other(tr(
+            "Codex did not create a sign-in session.",
+            "Codex не создал сеанс входа.",
+        ))
+    })?;
     let result = match response["authUrl"].as_str().filter(|url| auth_url(url)) {
         Some(url) => browser_login(server, account, id, url, cancel, report),
-        None => Err(io::Error::other("Codex вернул неожиданный адрес входа.")),
+        None => Err(io::Error::other(tr(
+            "Codex returned an unexpected sign-in address.",
+            "Codex вернул неожиданный адрес входа.",
+        ))),
     };
     if server.wire.as_mut().unwrap().login_result(id).is_none() {
         let _ = server.call("account/login/cancel", json!({"loginId":id}));
     }
     result?;
     if server.email()?.as_deref() != Some(account.key().as_str()) {
-        return Err(io::Error::other("OpenAI вернул другой аккаунт."));
+        return Err(io::Error::other(tr(
+            "OpenAI signed in to a different account.",
+            "OpenAI вернул другой аккаунт.",
+        )));
     }
     Ok(())
 }
@@ -541,41 +617,51 @@ pub fn switch(
     account: &Account,
     cancel: &Cancellation,
     reopen_interrupted_chats: bool,
+    retry_quota_chats: bool,
+    allow_phone: bool,
     status: &dyn Fn(&str),
     save: &dyn Fn(Usage),
 ) -> io::Result<SwitchOutcome> {
     cancel.check()?;
+    let quota_since = retry_quota_chats
+        .then(|| crate::model::now().saturating_sub(task_resume::RECENT_QUOTA_SECONDS));
     let mut server = Server::start(false)?;
     let changed = server.email()?.as_deref() != Some(account.key().as_str());
     if changed {
-        authenticate(&mut server, account, cancel, Some(status))?;
+        authenticate(&mut server, account, cancel, allow_phone.then_some(status))?;
     }
     cancel.check()?;
-    status("Обновляю лимиты…");
+    status(tr(CHECKING_LIMITS[0], CHECKING_LIMITS[1]));
     let usage = server.limits().ok();
     let checked = usage.is_some();
     if let Some(usage) = usage {
         save(usage);
     }
     drop(server);
-    let tasks = if reopen_interrupted_chats {
-        task_resume::active().map(Some)
+    let tasks = if reopen_interrupted_chats || retry_quota_chats {
+        task_resume::before_switch(reopen_interrupted_chats, quota_since).map(Some)
     } else {
         Ok(None)
     };
     cancel.commit()?;
-    status("Завершаю процессы предыдущего ChatGPT Desktop…");
+    status(tr(
+        "Stopping the previous ChatGPT Desktop processes…",
+        "Завершаю процессы предыдущего ChatGPT Desktop…",
+    ));
     let mut chats = Ok(Vec::new());
     native::reopen_desktop(&account.thread, || {
         chats = match tasks {
-            Ok(Some(tasks)) => task_resume::interrupted_chats(&tasks),
+            Ok(Some(tasks)) => task_resume::interrupted_chats(&tasks, quota_since),
             Ok(None) => Ok(Vec::new()),
             Err(error) => Err(error),
         };
         if let Ok(chats) = &mut chats
             && !chats.is_empty()
         {
-            status("Ставлю «Продолжи» в очередь прерванных чатов…");
+            status(tr(
+                "Queuing “Continue” in interrupted chats…",
+                "Ставлю «Продолжи» в очередь прерванных чатов…",
+            ));
             for chat in chats {
                 let _ = chat.queue_continuation();
             }
@@ -587,7 +673,10 @@ pub fn switch(
     })?;
     let reopened = match chats {
         Ok(chats) if !chats.is_empty() => {
-            status("Открываю прерванные чаты в ChatGPT Desktop…");
+            status(tr(
+                "Opening interrupted chats in ChatGPT Desktop…",
+                "Открываю прерванные чаты в ChatGPT Desktop…",
+            ));
             let total = chats.len();
             let queued = chats.iter().filter(|chat| chat.was_queued()).count();
             let mut opened = 0;

@@ -5,10 +5,10 @@
 Переключение аккаунтов ChatGPT Desktop на Windows.
 
 - Лимиты за 5 часов и неделю. Уведомления о сбросе в трее.
-- Выбор аккаунта из трея. Продолжение прерванных задач Codex.
+- Смена аккаунта из трея или при низком лимите. Продолжение задач Codex после смены.
 - Импорт CSV и зашифрованные копии.
 
-Распакуйте архив и откройте `GPTSwap.exe`. Нужны Windows x64, ChatGPT Desktop, Codex CLI, Edge и драйвер Vulkan.
+Распакуйте архив и откройте `GPTSwap.exe`. Нужны Windows x64, ChatGPT Desktop, Codex CLI, Edge и драйвер Vulkan. Язык и обновления доступны в настройках.
 
 ![Список аккаунтов](docs/screenshots/accounts.jpg)
 ![Настройки](docs/screenshots/settings.jpg)

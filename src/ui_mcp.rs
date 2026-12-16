@@ -208,14 +208,27 @@ impl App {
             error: None,
         });
         match state {
-            LeaseState::Ready => self.status("Аккаунт зарезервирован через MCP."),
+            LeaseState::Ready => self.status(tr(
+                "Account reserved by MCP.",
+                "Аккаунт зарезервирован через MCP.",
+            )),
             LeaseState::Checking => {
                 self.next_active = Instant::now();
-                self.status("Проверяю лимиты для брони MCP…");
+                self.status(tr(
+                    "Checking quota for the MCP reservation…",
+                    "Проверяю лимиты для брони MCP…",
+                ));
             }
             _ => self.enqueue(
-                Request::Switch { key, force: false },
-                "Готовлю переключение по запросу MCP…",
+                Request::Switch {
+                    key,
+                    force: false,
+                    automatic: false,
+                },
+                tr(
+                    "Preparing an MCP switch…",
+                    "Готовлю переключение по запросу MCP…",
+                ),
             ),
         }
         json!({"ok":true,"lease":self.lease.as_ref().unwrap().status(true)})
@@ -245,7 +258,10 @@ impl App {
         let count = keys.len();
         self.enqueue(
             Request::Ping(keys),
-            "Готовлю проверку лимитов по запросу MCP…",
+            tr(
+                "Preparing to check quota for MCP…",
+                "Готовлю проверку лимитов по запросу MCP…",
+            ),
         );
         json!({"ok":true,"state":"refresh_queued","account_count":count})
     }
@@ -302,12 +318,15 @@ impl App {
                     );
                 }
                 lease.state = LeaseState::Cancelling;
-                self.status("Отменяю переключение MCP…");
+                self.status(tr(
+                    "Cancelling the MCP switch…",
+                    "Отменяю переключение MCP…",
+                ));
                 return json!({"ok":true,"state":"cancelling"});
             }
         }
         self.lease = None;
-        self.status("Бронь MCP снята.");
+        self.status(tr("MCP reservation released.", "Бронь MCP снята."));
         json!({"ok":true,"state":"released"})
     }
 

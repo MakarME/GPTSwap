@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use std::{
     io,
     ptr::{null, null_mut},
@@ -73,7 +74,7 @@ impl Drop for Algorithm {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -83,6 +84,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn account_id(key: &str) -> io::Result<String> {
+    Ok(hex(&sha256(key.as_bytes())?[..16]))
+}
+
+pub fn sha256(bytes: &[u8]) -> io::Result<[u8; 32]> {
     let algorithm = Algorithm::open(BCRYPT_SHA256_ALGORITHM, 0)?;
     let mut digest = [0u8; 32];
     nt(unsafe {
@@ -90,13 +95,13 @@ pub fn account_id(key: &str) -> io::Result<String> {
             algorithm.0,
             null(),
             0,
-            key.as_ptr(),
-            key.len() as u32,
+            bytes.as_ptr(),
+            bytes.len().try_into().map_err(io::Error::other)?,
             digest.as_mut_ptr(),
             digest.len() as u32,
         )
     })?;
-    Ok(hex(&digest[..16]))
+    Ok(digest)
 }
 
 pub fn lease_id() -> io::Result<String> {
@@ -137,7 +142,12 @@ pub fn decode_base32(value: &str) -> io::Result<Vec<u8>> {
         let n = match digit {
             b'A'..=b'Z' => digit - b'A',
             b'2'..=b'7' => digit - b'2' + 26,
-            _ => return Err(io::Error::other("Ключ 2FA должен быть в Base32.")),
+            _ => {
+                return Err(io::Error::other(tr(
+                    "The 2FA key must use Base32.",
+                    "Ключ 2FA должен быть в Base32.",
+                )));
+            }
         };
         buffer = (buffer << 5) | u16::from(n);
         bits += 5;
@@ -148,7 +158,10 @@ pub fn decode_base32(value: &str) -> io::Result<Vec<u8>> {
         }
     }
     if bytes.is_empty() || buffer != 0 || bits >= 5 {
-        return Err(io::Error::other("Ключ 2FA повреждён или неполон."));
+        return Err(io::Error::other(tr(
+            "The 2FA key is invalid or incomplete.",
+            "Ключ 2FA повреждён или неполон.",
+        )));
     }
     Ok(bytes)
 }
@@ -187,7 +200,10 @@ const TAG: usize = 16;
 
 pub fn seal(bytes: &[u8], password: &str) -> io::Result<Vec<u8>> {
     if password.chars().count() < 12 {
-        return Err(io::Error::other("Введите пароль из 12 или более символов."));
+        return Err(io::Error::other(tr(
+            "Enter a password of at least 12 characters.",
+            "Введите пароль из 12 или более символов.",
+        )));
     }
     let mut header = [0u8; HEADER];
     header[..8].copy_from_slice(MAGIC);
@@ -206,9 +222,10 @@ pub fn seal(bytes: &[u8], password: &str) -> io::Result<Vec<u8>> {
 
 pub fn unseal(bytes: &[u8], password: &str) -> io::Result<Vec<u8>> {
     if bytes.len() < HEADER + TAG || !bytes.starts_with(MAGIC) {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
+            "This file is not a GPTSwap backup.",
             "Этот файл не является резервной копией GPTSwap.",
-        ));
+        )));
     }
     let mut tag = bytes[HEADER..HEADER + TAG].try_into().unwrap();
     crypt_backup(
@@ -218,7 +235,12 @@ pub fn unseal(bytes: &[u8], password: &str) -> io::Result<Vec<u8>> {
         &mut tag,
         false,
     )
-    .map_err(|_| io::Error::other("Пароль не подошёл или резервная копия повреждена."))
+    .map_err(|_| {
+        io::Error::other(tr(
+            "The password is wrong or the backup is damaged.",
+            "Пароль не подошёл или резервная копия повреждена.",
+        ))
+    })
 }
 
 fn crypt_backup(

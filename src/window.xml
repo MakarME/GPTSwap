@@ -6,78 +6,92 @@
     <VBox>
       <HeaderBar Name="header" Height="38">
         <HBox Spacing="6" Slot.Padding="12,0">
-          <Button Name="accountsTab" Text="Аккаунты" OnClicked="accounts"/>
-          <Button Name="settingsTab" Text="⚙  Настройки" OnClicked="settings"/>
+          <Button Name="accountsTab" Text="@accounts" OnClicked="accounts"/>
+          <Button Name="settingsTab" Text="@settings_tab" OnClicked="settings"/>
         </HBox>
       </HeaderBar>
       <Border Background="#39A968" Height="2"/>
       <VBox Name="accountsPane" Slot.Fill="1" Slot.Padding="20,17,20,17" Spacing="12">
         <HBox Spacing="8">
-          <Label Text="Аккаунты" FontSize="21" Slot.Fill="1" Slot.VAlign="Center"/>
-          <Button Text="Пингануть все" Name="pingAll" OnClicked="ping-all"/>
-          <Button Text="Добавить" Name="add" OnClicked="add"/>
+          <Label Text="@accounts" FontSize="21" Slot.Fill="1" Slot.VAlign="Center"/>
+          <Button Text="@check_all" Name="pingAll" OnClicked="ping-all"/>
+          <Button Text="@add" Name="add" OnClicked="add"/>
         </HBox>
         <Border Background="#121814DB" BorderColor="#425048" BorderWidth="1" CornerRadius="12" Padding="5" Slot.Fill="1">
           <Table Name="table" HeaderVisible="true" Striped="false" GridLines="false" Color.Input="#00000000"
                  Color.Border="#00000000" Color.Focus="#00000000" Metric.CornerRadius="6"/>
         </Border>
         <HBox Spacing="8">
-          <Label Name="status" Text="Выберите аккаунт" TextColor="#A5ADA8" Slot.Fill="1" Slot.VAlign="Center"/>
-          <Button Name="ping" Text="Пингануть" OnClicked="ping"/>
-          <Button Name="cancel" Text="Отменить" OnClicked="cancel" Tooltip="Остановить текущий вход или проверку лимитов"/>
-          <Button Name="edit" Text="Изменить" OnClicked="edit"/>
-          <Button Name="switch" Text="Переключить" Style="Primary" OnClicked="switch"/>
+          <Label Name="status" Text="@select_account" TextColor="#A5ADA8" Slot.Fill="1" Slot.VAlign="Center"/>
+          <Button Name="ping" Text="@check" OnClicked="ping"/>
+          <Button Name="cancel" Text="@cancel" OnClicked="cancel" Tooltip="@cancel_hint"/>
+          <Button Name="edit" Text="@edit" OnClicked="edit"/>
+          <Button Name="switch" Text="@switch" Style="Primary" OnClicked="switch"/>
         </HBox>
       </VBox>
       <VBox Name="editor" Slot.Fill="1" Slot.Padding="20,18,20,20" Spacing="11">
-        <Label Name="editTitle" Text="Аккаунт" FontSize="22"/>
-        <VBox Spacing="4"><Label Text="Электронная почта"/><TextInput Name="email" Placeholder="name@example.com"/></VBox>
+        <Label Name="editTitle" Text="@account" FontSize="22"/>
+        <VBox Spacing="4"><Label Text="@email"/><TextInput Name="email" Placeholder="name@example.com"/></VBox>
         <HBox Spacing="12">
-          <VBox Slot.Fill="1" Spacing="4"><Label Text="Пароль"/><TextInput Name="password" Password="true"/></VBox>
-          <VBox Slot.Fill="1" Spacing="4"><Label Text="Ключ 2FA"/><TextInput Name="secret" Password="true" Placeholder="AHGFJASHJFHJ"/></VBox>
+          <VBox Slot.Fill="1" Spacing="4"><Label Text="@password"/><TextInput Name="password" Password="true"/></VBox>
+          <VBox Slot.Fill="1" Spacing="4"><Label Text="@totp"/><TextInput Name="secret" Password="true" Placeholder="AHGFJASHJFHJ"/></VBox>
         </HBox>
         <Label Name="editStatus" TextColor="#E88983" Slot.Fill="1"/>
-        <HBox Spacing="8"><Label Slot.Fill="1"/><Button Text="Назад" OnClicked="accounts"/><Button Text="Сохранить" Style="Primary" OnClicked="save"/></HBox>
+        <HBox Spacing="8"><Label Slot.Fill="1"/><Button Text="@back" OnClicked="accounts"/><Button Text="@save" Style="Primary" OnClicked="save"/></HBox>
       </VBox>
       <VBox Name="settingsPane" Slot.Fill="1" Slot.Padding="20,16,20,16" Spacing="10">
         <HBox Spacing="10">
-          <Label Text="Настройки" FontSize="22" Slot.Fill="1"/>
-          <Button Text="Импорт CSV" Name="import" OnClicked="import" Tooltip="CSV UTF-8 · mail;pass;2faRAWcode"/>
+          <Label Text="@settings" FontSize="22" Slot.Fill="1"/>
+          <Label Text="@language" Slot.VAlign="Center"/>
+          <ComboBox Name="languagePicker" Width="126" AccessibleName="@language" OnChanged="language"/>
+          <Button Text="@import_csv" Name="import" OnClicked="import" Tooltip="CSV UTF-8 · mail;pass;2faRAWcode"/>
         </HBox>
         <HBox Spacing="22">
-          <Checkbox Name="minimizeToTray" Text="Сворачивать в трей при закрытии" Style="Switch" OnChanged="tray-setting"/>
-          <Checkbox Name="startWithWindows" Text="Запускать с Windows" Style="Switch" OnChanged="startup-setting"/>
-          <Checkbox Name="mcpEnabled" Text="Включить MCP" Style="Switch" OnChanged="mcp-setting"
-                    Tooltip="Разрешает Claude и другим локальным MCP-клиентам управлять аккаунтами. Действует сразу."/>
+          <Checkbox Name="minimizeToTray" Text="@minimize" Style="Switch" OnChanged="tray-setting"/>
+          <Checkbox Name="startWithWindows" Text="@startup" Style="Switch" OnChanged="startup-setting"/>
+          <Checkbox Name="mcpEnabled" Text="@mcp" Style="Switch" OnChanged="mcp-setting"
+                    Tooltip="@mcp_hint"/>
         </HBox>
         <HBox Spacing="8">
-          <Label Text="При автосвапе предупреждать, если остаток за 5 часов ниже" Slot.VAlign="Center"/>
+          <Label Text="@warn_threshold" Slot.VAlign="Center"/>
           <SpinBox Name="swapWarning" Min="0" Max="100" Step="1" Decimals="0" Width="78"
-                   AccessibleName="Порог предупреждения при автосвапе"
-                   Tooltip="0 отключает предупреждение" OnChanged="swap-warning-setting"/>
+                   AccessibleName="@warn_access"
+                   Tooltip="@warn_hint" OnChanged="swap-warning-setting"/>
+          <Label Text="%" Slot.VAlign="Center"/>
+        </HBox>
+        <HBox Spacing="8">
+          <Checkbox Name="autoSwitch" Text="@auto_switch" Style="Switch" OnChanged="auto-switch-setting"/>
+          <SpinBox Name="autoThreshold" Min="1" Max="100" Step="1" Decimals="0" Width="78"
+                   AccessibleName="@auto_threshold" OnChanged="auto-threshold-setting"/>
           <Label Text="%" Slot.VAlign="Center"/>
         </HBox>
         <HBox Spacing="14">
-          <Checkbox Name="reopenChats" Text="Продолжать задачи в Desktop" Style="Switch"
-                    OnChanged="reopen-chats" Tooltip="После принудительного свапа отправляет «Продолжи» в те же локальные чаты ChatGPT Desktop."/>
-          <Checkbox Name="waitForTasks" Text="Ждать завершения задач" Style="Switch"
-                    OnChanged="wait-for-tasks" Tooltip="В трее доступно действие «Переключить сейчас»"/>
-          <Checkbox Name="balanceLimits" Text="Для длинных задач" Style="Switch"
-                    OnChanged="balance-limits" Tooltip="При автосвапе учитывает меньший из двух остатков"/>
+          <Checkbox Name="reopenChats" Text="@resume" Style="Switch"
+                    OnChanged="reopen-chats" Tooltip="@resume_hint"/>
+          <Checkbox Name="waitForTasks" Text="@wait_tasks" Style="Switch"
+                    OnChanged="wait-for-tasks" Tooltip="@wait_hint"/>
+          <Checkbox Name="balanceLimits" Text="@long_tasks" Style="Switch"
+                    OnChanged="balance-limits" Tooltip="@long_hint"/>
         </HBox>
+        <Checkbox Name="retryQuotaChats" Text="@retry_quota" Style="Switch" OnChanged="retry-quota"
+                  Tooltip="@retry_quota_hint"/>
         <Border Background="#1D1E1E" BorderColor="#333635" BorderWidth="1" CornerRadius="9" Padding="15">
           <VBox Spacing="8">
-            <Label Text="Резервные копии" FontSize="16"/>
+            <Label Text="@backups" FontSize="16"/>
             <HBox Spacing="8">
-              <TextInput Name="backupPassword" Placeholder="Пароль копии" Password="true" Slot.Fill="1"/>
-              <TextInput Name="backupConfirm" Placeholder="Повторите пароль для экспорта" Password="true" Slot.Fill="1"/>
+              <TextInput Name="backupPassword" Placeholder="@backup_password" Password="true" Slot.Fill="1"/>
+              <TextInput Name="backupConfirm" Placeholder="@confirm_password" Password="true" Slot.Fill="1"/>
             </HBox>
             <HBox Spacing="8">
-              <Button Name="restore" Text="Восстановить из файла" OnClicked="restore"/>
-              <Button Name="export" Text="Экспортировать" Style="Primary" OnClicked="export"/>
+              <Button Name="restore" Text="@restore" OnClicked="restore"/>
+              <Button Name="export" Text="@export" Style="Primary" OnClicked="export"/>
             </HBox>
           </VBox>
         </Border>
+        <HBox Spacing="10">
+          <Label Name="updateStatus" TextColor="#A5ADA8" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+          <Button Name="updateButton" Text="@check_updates" OnClicked="update"/>
+        </HBox>
         <Label Name="settingsStatus" TextColor="#A5ADA8" Wrap="true"/>
       </VBox>
     </VBox>

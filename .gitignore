@@ -14,6 +14,7 @@ __pycache__/
 
 # Account exports and local credentials
 *.csv
+!/src/locale.csv
 *.gptsbackup
 accounts*.dat
 .env

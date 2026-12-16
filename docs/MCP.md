@@ -1,6 +1,6 @@
 # MCP
 
-Turn on **Настройки → Включить MCP**. Use the full path to `GPTSwap.exe` as a stdio command. It takes no arguments.
+Turn on **Settings → Enable MCP**. Use the full path to `GPTSwap.exe` as a stdio command. It takes no arguments.
 
 ```powershell
 claude mcp add --transport stdio --scope user gptswap -- "C:\Tools\GPTSwap\GPTSwap.exe"

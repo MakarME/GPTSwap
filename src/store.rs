@@ -1,4 +1,6 @@
-use crate::{crypto, model::Account};
+use crate::i18n::local_format;
+use crate::i18n::tr;
+use crate::{crypto, i18n::Language, model::Account};
 use std::{
     env, fs,
     io::{self, Write},
@@ -12,10 +14,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub language: Language,
     pub minimize_to_tray: bool,
     pub swap_warning_percent: u8,
+    pub auto_switch: bool,
+    pub auto_switch_percent: u8,
     #[serde(alias = "resume_tasks")]
     pub reopen_interrupted_chats: bool,
+    pub retry_quota_chats: bool,
     pub wait_for_tasks: bool,
     pub balance_limits: bool,
     pub mcp_enabled: bool,
@@ -24,9 +30,13 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            language: Language::System,
             minimize_to_tray: false,
             swap_warning_percent: 20,
+            auto_switch: false,
+            auto_switch_percent: 15,
             reopen_interrupted_chats: false,
+            retry_quota_chats: false,
             wait_for_tasks: false,
             balance_limits: false,
             mcp_enabled: true,
@@ -54,7 +64,12 @@ pub fn directory() -> io::Result<PathBuf> {
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|p| p.join("GPTSwap"))
-        .ok_or_else(|| io::Error::other("Не найдена папка LocalAppData."))
+        .ok_or_else(|| {
+            io::Error::other(tr(
+                "LocalAppData folder not found.",
+                "Не найдена папка LocalAppData.",
+            ))
+        })
 }
 
 pub fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -63,7 +78,10 @@ pub fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 
 fn read(path: &Path) -> io::Result<Vec<u8>> {
     if fs::metadata(path)?.len() > 16 * 1024 * 1024 {
-        return Err(io::Error::other("Файл слишком большой."));
+        return Err(io::Error::other(tr(
+            "The file is too large.",
+            "Файл слишком большой.",
+        )));
     }
     fs::read(path)
 }
@@ -86,7 +104,8 @@ pub fn load(root: &Path) -> io::Result<(Vec<Account>, bool)> {
             {
                 Ok((Vec::new(), false))
             }
-            Err(_) => Err(io::Error::other(format!(
+            Err(_) => Err(io::Error::other(local_format!(
+                "Could not open the account vault: {original}",
                 "Не удалось открыть хранилище аккаунтов: {original}"
             ))),
         },
@@ -96,7 +115,7 @@ pub fn load(root: &Path) -> io::Result<(Vec<Account>, bool)> {
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = path
         .file_name()
-        .ok_or_else(|| io::Error::other("Укажите имя файла."))?;
+        .ok_or_else(|| io::Error::other(tr("Enter a file name.", "Укажите имя файла.")))?;
     let mut temp_name = file_name.to_os_string();
     temp_name.push(format!(".{}.tmp", std::process::id()));
     let temp = path.with_file_name(temp_name);
@@ -150,9 +169,10 @@ pub fn export(path: &Path, accounts: &[Account], password: &str) -> io::Result<(
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("gptsbackup"))
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
+            "Use the .gptsbackup extension for backups.",
             "Для резервной копии используйте расширение .gptsbackup.",
-        ));
+        )));
     }
     let mut data = serde_json::to_vec(accounts)?;
     let encrypted = crypto::seal(&data, password);
@@ -195,7 +215,10 @@ pub fn validate(mut account: Account) -> io::Result<Account> {
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err(io::Error::other("Проверьте адрес электронной почты."));
+        return Err(io::Error::other(tr(
+            "Check the email address.",
+            "Проверьте адрес электронной почты.",
+        )));
     }
     if !account.thread.is_empty()
         && !account
@@ -205,9 +228,10 @@ pub fn validate(mut account: Account) -> io::Result<Account> {
                 id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
             })
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
+            "Enter a local chat link like codex://threads/…",
             "Ссылка должна вести в локальный чат codex://threads/…",
-        ));
+        )));
     }
     if let Some(uri) = account.secret.trim().strip_prefix("otpauth://totp/") {
         let query = uri.split_once('?').map_or("", |(_, query)| query);
@@ -217,20 +241,29 @@ pub fn validate(mut account: Account) -> io::Result<Account> {
             match key {
                 "secret" => secret = Some(value),
                 "algorithm" if !value.eq_ignore_ascii_case("sha1") => {
-                    return Err(io::Error::other("Поддерживается TOTP с SHA-1."));
+                    return Err(io::Error::other(tr(
+                        "TOTP must use SHA-1.",
+                        "Поддерживается TOTP с SHA-1.",
+                    )));
                 }
                 "period" if value != "30" => {
-                    return Err(io::Error::other("Период TOTP должен быть 30 секунд."));
+                    return Err(io::Error::other(tr(
+                        "The TOTP interval must be 30 seconds.",
+                        "Период TOTP должен быть 30 секунд.",
+                    )));
                 }
                 "digits" if value != "6" => {
-                    return Err(io::Error::other("Код TOTP должен состоять из 6 цифр."));
+                    return Err(io::Error::other(tr(
+                        "The TOTP code must have 6 digits.",
+                        "Код TOTP должен состоять из 6 цифр.",
+                    )));
                 }
                 _ => {}
             }
         }
-        account.secret = secret
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| io::Error::other("В ссылке нет ключа TOTP."))?;
+        account.secret = secret.filter(|value| !value.is_empty()).ok_or_else(|| {
+            io::Error::other(tr("The link has no TOTP key.", "В ссылке нет ключа TOTP."))
+        })?;
     }
     account.secret = account
         .secret
@@ -277,14 +310,20 @@ fn csv_rows(text: &str, separator: char) -> io::Result<Vec<Vec<String>>> {
             quoted = true;
         } else if after_quote {
             if ch != ' ' {
-                return Err(io::Error::other("Некорректные кавычки в CSV."));
+                return Err(io::Error::other(tr(
+                    "Invalid quoting in the CSV.",
+                    "Некорректные кавычки в CSV.",
+                )));
             }
         } else {
             field.push(ch);
         }
     }
     if quoted {
-        return Err(io::Error::other("В CSV есть незакрытая кавычка."));
+        return Err(io::Error::other(tr(
+            "The CSV has an unclosed quote.",
+            "В CSV есть незакрытая кавычка.",
+        )));
     }
     if !field.is_empty() || !row.is_empty() || after_quote {
         row.push(field);
@@ -294,8 +333,12 @@ fn csv_rows(text: &str, separator: char) -> io::Result<Vec<Vec<String>>> {
 }
 
 pub fn import_csv(path: &Path) -> io::Result<Vec<Account>> {
-    let text = String::from_utf8(read(path)?)
-        .map_err(|_| io::Error::other("Сохраните CSV в кодировке UTF-8."))?;
+    let text = String::from_utf8(read(path)?).map_err(|_| {
+        io::Error::other(tr(
+            "Save the CSV as UTF-8.",
+            "Сохраните CSV в кодировке UTF-8.",
+        ))
+    })?;
     parse_csv(&text)
 }
 
@@ -344,7 +387,8 @@ fn parse_csv(text: &str) -> io::Result<Vec<Account>> {
         let mut accounts = Vec::new();
         for (index, row) in rows {
             if !with_header && row.len() != 3 {
-                return Err(io::Error::other(format!(
+                return Err(io::Error::other(local_format!(
+                    "Row {}. Expected three columns.",
                     "Строка {}. Ожидается три столбца.",
                     index + 1
                 )));
@@ -365,17 +409,23 @@ fn parse_csv(text: &str) -> io::Result<Vec<Account>> {
                     secret,
                     ..Default::default()
                 })
-                .map_err(|e| io::Error::other(format!("Строка {}. {e}", index + 1)))?,
+                .map_err(|e| {
+                    io::Error::other(local_format!("Row {}. {e}", "Строка {}. {e}", index + 1))
+                })?,
             );
         }
         if accounts.is_empty() {
-            return Err(io::Error::other("В CSV нет аккаунтов."));
+            return Err(io::Error::other(tr(
+                "The CSV has no accounts.",
+                "В CSV нет аккаунтов.",
+            )));
         }
         return Ok(accounts);
     }
-    Err(io::Error::other(
+    Err(io::Error::other(tr(
+        "Expected a CSV with mail;pass;2faRAWcode columns.",
         "Ожидается CSV с колонками mail;pass;2faRAWcode.",
-    ))
+    )))
 }
 
 pub fn merge(target: &mut Vec<Account>, accounts: Vec<Account>) {

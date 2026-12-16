@@ -167,6 +167,25 @@ pub fn best_for_swap<'a>(
         .map(|(account, five_hour, _, _)| (account, five_hour))
 }
 
+pub fn low_limit(usage: &Usage, now: u64, threshold: u8) -> Option<u8> {
+    if now.saturating_sub(usage.checked_at) > 120 {
+        return None;
+    }
+    [usage.five_hour, usage.weekly]
+        .into_iter()
+        .flatten()
+        .filter(|window| window.next_reset().is_none_or(|at| at > now))
+        .map(|window| window.remaining)
+        .filter(|&remaining| remaining < threshold)
+        .min()
+}
+
+pub fn better_quota(usage: Option<&Usage>, now: u64, low: u8) -> Option<(u8, u8, u8)> {
+    let (five, week) = usage?.available(now)?;
+    let score = five.min(week);
+    (score > low).then_some((score, five, week))
+}
+
 pub fn rank(
     usage: Option<&Usage>,
     now: u64,
@@ -208,11 +227,13 @@ pub fn rank(
 }
 
 pub fn countdown(seconds: u64) -> String {
+    use crate::i18n::tr;
+    let [day, hour, minute, second] = tr(&["d", "h", "min", "s"], &["д", "ч", "мин", "с"]);
     match seconds {
-        n if n >= 86400 => format!("{} д {} ч", n / 86400, n % 86400 / 3600),
-        n if n >= 3600 => format!("{} ч {:02} мин", n / 3600, n % 3600 / 60),
-        n if n >= 60 => format!("{} мин", n / 60),
-        n => format!("{n} с"),
+        n if n >= 86400 => format!("{} {day} {} {hour}", n / 86400, n % 86400 / 3600),
+        n if n >= 3600 => format!("{} {hour} {:02} {minute}", n / 3600, n % 3600 / 60),
+        n if n >= 60 => format!("{} {minute}", n / 60),
+        n => format!("{n} {second}"),
     }
 }
 
@@ -220,7 +241,11 @@ pub fn describe(window: Option<Window>, now: u64) -> String {
     let Some(w) = window else { return "—".into() };
     match w.next_reset() {
         None => format!("{}%", w.remaining),
-        Some(t) if t <= now => format!("{}% · сверяю", w.remaining),
+        Some(t) if t <= now => format!(
+            "{}% · {}",
+            w.remaining,
+            crate::i18n::tr("checking", "сверяю")
+        ),
         Some(t) => format!("{}% · {}", w.remaining, countdown(t - now)),
     }
 }
@@ -242,6 +267,35 @@ mod tests {
             }),
             ..Usage::default()
         }
+    }
+
+    #[test]
+    fn automatic_switch_uses_the_lower_quota_and_requires_an_improvement() {
+        let now = 1000;
+        let current = Usage {
+            checked_at: now,
+            ..limits(90, 0)
+        };
+        assert_eq!(low_limit(&current, now, 15), Some(0));
+        let low = low_limit(&current, now, 15).unwrap();
+        assert_eq!(better_quota(Some(&limits(80, 0)), now, low), None);
+        assert_eq!(
+            better_quota(Some(&limits(70, 40)), now, low),
+            Some((40, 70, 40))
+        );
+        assert_eq!(better_quota(Some(&limits(15, 15)), now, 15), None);
+        assert_eq!(low_limit(&current, now + 121, 15), None);
+        assert_eq!(
+            low_limit(
+                &Usage {
+                    checked_at: now,
+                    ..limits(15, 90)
+                },
+                now,
+                15
+            ),
+            None
+        );
     }
 
     #[test]

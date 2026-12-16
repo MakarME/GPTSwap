@@ -5,10 +5,10 @@
 Switch ChatGPT Desktop accounts on Windows.
 
 - Track 5-hour and weekly limits. Get a tray alert when an account is ready.
-- Pick an account from the tray. Resume interrupted Codex tasks.
+- Switch from the tray or automatically when quota is low. Resume Codex tasks after a switch.
 - Import CSV and keep encrypted backups.
 
-Unzip the release and open `GPTSwap.exe`. Requires Windows x64, ChatGPT Desktop, Codex CLI, Edge, and a Vulkan driver. The app UI is in Russian.
+Unzip the release and open `GPTSwap.exe`. Requires Windows x64, ChatGPT Desktop, Codex CLI, Edge, and a Vulkan driver. Change the language or install updates in Settings.
 
 ![Account list](docs/screenshots/accounts.jpg)
 ![Settings](docs/screenshots/settings.jpg)
