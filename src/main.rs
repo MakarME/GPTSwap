@@ -11,11 +11,30 @@ mod store;
 mod task_resume;
 mod ui;
 mod update;
+mod update_install;
 
 fn main() {
+    let os_args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(command @ ("--apply-update" | "--update-launch")) =
+        os_args.first().and_then(|argument| argument.to_str())
+    {
+        let outcome = if command == "--apply-update" {
+            update_install::apply(&os_args[1..])
+        } else {
+            update_install::Startup::open(&os_args[1..]).and_then(|startup| run(&[], Some(startup)))
+        };
+        if let Err(error) = outcome {
+            // The updater reports a launch failure after restoring the previous executable.
+            if command == "--apply-update" {
+                ui::native_error(&error.to_string());
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     let stdio = args == ["--mcp"] || (args.is_empty() && mcp::has_stdio_transport());
-    let outcome = if stdio { mcp::run() } else { run(&args) };
+    let outcome = if stdio { mcp::run() } else { run(&args, None) };
     if let Err(error) = outcome {
         if !stdio && (args.is_empty() || args.as_slice() == ["--startup"]) {
             ui::native_error(&error.to_string());
@@ -26,7 +45,7 @@ fn main() {
     }
 }
 
-fn run(args: &[String]) -> std::io::Result<()> {
+fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Result<()> {
     let at_startup = args == ["--startup"];
     let mcp_host = args == ["--mcp-host"];
     match args.first().map(String::as_str) {
@@ -86,7 +105,12 @@ fn run(args: &[String]) -> std::io::Result<()> {
         Some(_) => return Err(std::io::Error::other("Неизвестный параметр запуска.")),
         None => {}
     }
-    let Some(_instance) = native::single_instance()? else {
+    let instance = if startup.is_some() {
+        Some(native::instance_marker()?.0)
+    } else {
+        native::single_instance()?
+    };
+    let Some(_instance) = instance else {
         if at_startup || mcp_host {
             return Ok(());
         }
@@ -94,5 +118,5 @@ fn run(args: &[String]) -> std::io::Result<()> {
     };
     let directory = store::directory()?;
     let (accounts, restored) = store::load(&directory)?;
-    ui::run(directory, accounts, restored, at_startup, mcp_host)
+    ui::run(directory, accounts, restored, at_startup, mcp_host, startup)
 }

@@ -278,6 +278,7 @@ pub fn run(
     restored: bool,
     at_startup: bool,
     mcp_host: bool,
+    startup: Option<crate::update_install::Startup>,
 ) -> io::Result<()> {
     let (prefs, prefs_error) = match store::load_preferences(&dir) {
         Ok(prefs) => (prefs, None),
@@ -533,6 +534,9 @@ pub fn run(
     app.render();
     app.update_tray_tooltip();
     app.poll();
+    if let Some(startup) = startup {
+        startup.ready();
+    }
 
     let mut window = MaybeUninit::<RNativeWindow>::uninit();
     let hwnd = if unsafe { Rwindow_get_native_handle(root, window.as_mut_ptr()) } != 0 {

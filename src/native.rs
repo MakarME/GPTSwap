@@ -128,12 +128,17 @@ fn ok(value: i32) -> io::Result<()> {
 }
 
 pub fn single_instance() -> io::Result<Option<OwnedHandle>> {
+    let (handle, already) = instance_marker()?;
+    Ok((!already).then_some(handle))
+}
+
+pub fn instance_marker() -> io::Result<(OwnedHandle, bool)> {
     let handle = unsafe { CreateMutexW(null(), 0, wide(OsStr::new(r"Local\GPTSwap")).as_ptr()) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
     let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    Ok((!already).then_some(owned(handle)))
+    Ok((owned(handle), already))
 }
 
 fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {

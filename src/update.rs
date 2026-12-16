@@ -233,19 +233,7 @@ impl Drop for Staged {
 
 impl Staged {
     pub fn restart(mut self) -> io::Result<()> {
-        system_command("WindowsPowerShell/v1.0/powershell.exe")?
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                include_str!("install_update.ps1"),
-            ])
-            .env("GPTSWAP_UPDATE_TARGET", &self.target)
-            .env("GPTSWAP_UPDATE_STAGE", &self.dir)
-            .env("GPTSWAP_UPDATE_SHA256", &self.sha256)
-            .env("GPTSWAP_UPDATE_PARENT", std::process::id().to_string())
-            .stdout(Stdio::null())
-            .spawn()?;
+        crate::update_install::handoff(&self.target, &self.dir, &self.sha256)?;
         self.handed_off = true;
         Ok(())
     }
@@ -259,7 +247,11 @@ fn stage_package(release: &Release, target: &Path, bytes: &[u8]) -> io::Result<S
             "Не найдена папка GPTSwap.",
         ))
     })?;
-    let dir = installation.join(format!(".gptswap-update-{}", crypto::lease_id()?));
+    let dir = installation.join(format!(
+        "{}{}",
+        crate::update_install::STAGE_PREFIX,
+        crypto::lease_id()?
+    ));
     fs::create_dir(&dir).map_err(|error| {
         io::Error::other(local_format!(
             "Could not create files in the GPTSwap folder. {error}",
