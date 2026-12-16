@@ -13,6 +13,6 @@ Unzip the release and open `GPTSwap.exe`. Requires Windows x64, ChatGPT Desktop,
 ![Account list](docs/screenshots/accounts.jpg)
 ![Settings](docs/screenshots/settings.jpg)
 
-Build with `pwsh -File build.ps1 -Test`. Requires Rust, Git, CMake, and Visual Studio 2022 Build Tools with the Windows SDK. UI by [Raven](https://github.com/oscar-soirey/Raven).
+In Command Prompt, run `build.cmd`. The result is `dist\GPTSwap.exe`. Use `build.cmd --test` to run tests too. Requires Rust, Git, CMake, and Visual Studio 2022 Build Tools with the Windows SDK. UI by [Raven](https://github.com/oscar-soirey/Raven).
 
 [GNU GPLv3](LICENSE)
