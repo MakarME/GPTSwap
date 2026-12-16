@@ -19,6 +19,11 @@ use windows_sys::Win32::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
+        JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject,
+        },
         Pipes::CreatePipe,
         RemoteDesktop::ProcessIdToSessionId,
         Threading::*,
@@ -159,11 +164,28 @@ impl Drop for Attributes {
 
 pub struct EdgeProcess {
     process: OwnedHandle,
+    job: OwnedHandle,
     pub pid: u32,
 }
 
 impl EdgeProcess {
     pub fn start(exe: &Path, cache: &Path) -> io::Result<(Self, File, File)> {
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = owned(job);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        ok(unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        })?;
+
         let (edge_read, client_write) = pipe()?;
         let (client_read, edge_write) = pipe()?;
         let handles = [edge_read.as_raw_handle(), edge_write.as_raw_handle()];
@@ -173,17 +195,29 @@ impl EdgeProcess {
 
         let mut size = 0;
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size);
         }
         if size == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut memory = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         ok(unsafe {
-            InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), 1, 0, &mut size)
+            InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), 2, 0, &mut size)
         })?;
         let mut attributes = Attributes(memory);
         let list = attributes.0.as_mut_ptr().cast();
+        let jobs = [job.as_raw_handle()];
+        ok(unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                jobs.as_ptr().cast(),
+                std::mem::size_of_val(&jobs),
+                null_mut(),
+                null_mut(),
+            )
+        })?;
         ok(unsafe {
             UpdateProcThreadAttribute(
                 list,
@@ -201,15 +235,17 @@ impl EdgeProcess {
         };
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-        startup.StartupInfo.wShowWindow = SW_SHOWMINNOACTIVE as u16;
+        startup.StartupInfo.wShowWindow = SW_HIDE as u16;
         let mut pi = PROCESS_INFORMATION::default();
         let mut line = OsString::from("\"");
         line.push(exe);
         line.push("\" \"--user-data-dir=");
         line.push(cache);
-        line.push("\" --no-first-run --lang=en-US --accept-lang=en-US,en --no-default-browser-check --disable-background-mode --remote-debugging-pipe");
+        line.push("\" --no-first-run --lang=en-US --accept-lang=en-US,en --no-default-browser-check --disable-background-mode --no-startup-window --remote-debugging-pipe");
+        // A compatibility relaunch loses the inherited DevTools pipe handles.
+        line.push(" --edge-skip-compat-layer-relaunch");
         line.push(format!(
-            " --remote-debugging-io-pipes={},{} --start-minimized about:blank",
+            " --remote-debugging-io-pipes={},{}",
             handles[0] as usize, handles[1] as usize
         ));
         ok(unsafe {
@@ -230,6 +266,7 @@ impl EdgeProcess {
         Ok((
             Self {
                 process: owned(pi.hProcess),
+                job,
                 pid: pi.dwProcessId,
             },
             client_read.into(),
@@ -237,13 +274,21 @@ impl EdgeProcess {
         ))
     }
 
+    pub fn exit_code(&self, wait_ms: u32) -> Option<u32> {
+        let handle = self.process.as_raw_handle();
+        if unsafe { WaitForSingleObject(handle, wait_ms) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code = 0;
+        (unsafe { GetExitCodeProcess(handle, &mut code) } != 0).then_some(code)
+    }
+
     pub fn close(&self) {
         let handle = self.process.as_raw_handle();
         unsafe {
-            if WaitForSingleObject(handle, 5000) != WAIT_OBJECT_0 {
-                TerminateProcess(handle, 1);
-                WaitForSingleObject(handle, 2000);
-            }
+            WaitForSingleObject(handle, 1500);
+            TerminateJobObject(self.job.as_raw_handle(), 1);
+            WaitForSingleObject(handle, 1500);
         }
     }
 }
@@ -266,22 +311,26 @@ fn windows() -> Vec<(HWND, u32)> {
 }
 
 pub fn edge_visibility(pid: u32, visible: bool) -> bool {
-    for (window, owner) in windows() {
-        if owner != pid {
-            continue;
+    let Some(window) = edge_window(pid) else {
+        return false;
+    };
+    unsafe {
+        ShowWindowAsync(window, if visible { SW_RESTORE } else { SW_HIDE });
+        if visible {
+            SetForegroundWindow(window);
         }
-        if !browser_window(window) {
-            continue;
-        }
-        unsafe {
-            ShowWindowAsync(window, if visible { SW_RESTORE } else { SW_HIDE });
-            if visible {
-                SetForegroundWindow(window);
-            }
-        }
-        return true;
     }
-    false
+    true
+}
+
+pub fn edge_window_visible(pid: u32) -> Option<bool> {
+    edge_window(pid).map(|window| unsafe { IsWindowVisible(window) != 0 })
+}
+
+fn edge_window(pid: u32) -> Option<HWND> {
+    windows()
+        .into_iter()
+        .find_map(|(window, owner)| (owner == pid && browser_window(window)).then_some(window))
 }
 
 fn browser_window(window: HWND) -> bool {

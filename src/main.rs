@@ -12,6 +12,7 @@ mod task_resume;
 mod ui;
 mod update;
 mod update_install;
+mod usage_history;
 
 fn main() {
     let os_args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -61,6 +62,9 @@ fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Re
             let (processes, windows) = native::desktop_inventory()?;
             println!("Desktop processes: {processes}; associated windows: {windows}");
             return Ok(());
+        }
+        Some("--check-edge") => {
+            return session::check_edge(args.get(1).is_some_and(|arg| arg == "--window"));
         }
         Some("--check-vault") => {
             let (accounts, recovered) = store::load(&store::directory()?)?;

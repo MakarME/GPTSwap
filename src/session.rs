@@ -85,7 +85,7 @@ impl Cancellation {
 
 struct Wire {
     tx: Box<dyn Write>,
-    rx: mpsc::Receiver<Value>,
+    rx: mpsc::Receiver<io::Result<Value>>,
     delimiter: u8,
     next_id: u64,
     login: Option<(String, bool)>,
@@ -97,6 +97,8 @@ struct ConnectionFailure {
     peer: &'static str,
     method: &'static str,
     timed_out: bool,
+    os_code: Option<i32>,
+    edge_exit_code: Option<u32>,
 }
 
 impl std::fmt::Display for ConnectionFailure {
@@ -105,6 +107,8 @@ impl std::fmt::Display for ConnectionFailure {
             peer,
             method,
             timed_out,
+            os_code,
+            edge_exit_code,
         } = self;
         let message = if *timed_out {
             local_format!(
@@ -117,7 +121,14 @@ impl std::fmt::Display for ConnectionFailure {
                 "{peer} закрыл соединение на шаге {method}."
             )
         };
-        formatter.write_str(&message)
+        formatter.write_str(&message)?;
+        if let Some(code) = edge_exit_code {
+            write!(formatter, " · exit 0x{code:08X}")?;
+        }
+        if let Some(code) = os_code {
+            write!(formatter, " · Windows {code}")?;
+        }
+        Ok(())
     }
 }
 
@@ -133,7 +144,14 @@ pub fn connection_detail(error: &io::Error) -> Option<String> {
             } else {
                 "disconnected"
             };
-            format!("{} {} during {}.", failure.peer, status, failure.method)
+            let mut message = format!("{} {} during {}.", failure.peer, status, failure.method);
+            if let Some(code) = failure.edge_exit_code {
+                message.push_str(&format!(" Browser exit code: 0x{code:08X}."));
+            }
+            if let Some(code) = failure.os_code {
+                message.push_str(&format!(" Windows error: {code}."));
+            }
+            message
         })
 }
 
@@ -163,12 +181,20 @@ impl Wire {
         thread::spawn(move || {
             let mut reader = BufReader::new(reader);
             let mut buffer = Vec::new();
-            while reader.read_until(delimiter, &mut buffer).unwrap_or(0) > 0 {
+            loop {
+                match reader.read_until(delimiter, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                        break;
+                    }
+                }
                 if buffer.last() == Some(&delimiter) {
                     buffer.pop();
                 }
                 if let Ok(value) = serde_json::from_slice(&buffer)
-                    && tx.send(value).is_err()
+                    && tx.send(Ok(value)).is_err()
                 {
                     break;
                 }
@@ -194,7 +220,7 @@ impl Wire {
 
     fn notify_initialized(&mut self) -> io::Result<()> {
         self.send(&json!({"method":"initialized"}))
-            .map_err(|error| self.connection_error("initialized", error.kind()))
+            .map_err(|error| self.connection_error("initialized", error))
     }
 
     fn observe(&mut self, message: &Value) {
@@ -223,15 +249,15 @@ impl Wire {
             message["sessionId"] = json!(session);
         }
         self.send(&message)
-            .map_err(|error| self.connection_error(method, error.kind()))?;
+            .map_err(|error| self.connection_error(method, error))?;
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(self.connection_error(method, io::ErrorKind::TimedOut));
+                return Err(self.connection_error(method, io::ErrorKind::TimedOut.into()));
             }
             match self.rx.recv_timeout(remaining) {
-                Ok(reply) => {
+                Ok(Ok(reply)) => {
                     self.observe(&reply);
                     if reply["id"] == id {
                         if reply.get("error").is_some() {
@@ -243,29 +269,33 @@ impl Wire {
                         return Ok(reply["result"].clone());
                     }
                 }
+                Ok(Err(error)) => return Err(self.connection_error(method, error)),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(self.connection_error(method, io::ErrorKind::TimedOut));
+                    return Err(self.connection_error(method, io::ErrorKind::TimedOut.into()));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(self.connection_error(method, io::ErrorKind::UnexpectedEof));
+                    return Err(self.connection_error(method, io::ErrorKind::UnexpectedEof.into()));
                 }
             }
         }
     }
 
-    fn connection_error(&self, method: &'static str, kind: io::ErrorKind) -> io::Error {
+    fn connection_error(&self, method: &'static str, error: io::Error) -> io::Error {
+        let kind = error.kind();
         io::Error::new(
             kind,
             ConnectionFailure {
                 peer: self.peer,
                 method,
                 timed_out: kind == io::ErrorKind::TimedOut,
+                os_code: error.raw_os_error(),
+                edge_exit_code: None,
             },
         )
     }
 
     fn login_result(&mut self, id: &str) -> Option<bool> {
-        while let Ok(message) = self.rx.try_recv() {
+        while let Ok(Ok(message)) = self.rx.try_recv() {
             self.observe(&message);
         }
         self.login
@@ -370,7 +400,7 @@ struct Browser {
     session: String,
 }
 impl Browser {
-    fn open(url: &str) -> io::Result<Self> {
+    fn open(url: &str, can_show_window: bool) -> io::Result<Self> {
         let cache = (0..40)
             .find_map(|n| {
                 let path = std::env::temp_dir().join(format!(
@@ -401,37 +431,26 @@ impl Browser {
             cache,
             session: String::new(),
         };
-        let targets = browser.wire.call(
-            "Target.getTargets",
-            Value::Null,
-            None,
-            Duration::from_secs(12),
-        )?;
-        let default = targets["targetInfos"]
-            .as_array()
-            .and_then(|list| {
-                list.iter()
-                    .find(|v| v["type"] == "page" && v["url"] == "about:blank")
-            })
-            .and_then(|v| v["targetId"].as_str());
-        let target = match default {
-            Some(id) => id.to_owned(),
-            None => browser.wire.call(
-                "Target.createTarget",
-                json!({"url":"about:blank"}),
-                None,
-                Duration::from_secs(6),
-            )?["targetId"]
-                .as_str()
-                .ok_or_else(|| {
-                    io::Error::other(tr("Edge did not open a tab.", "Edge не открыл вкладку."))
-                })?
-                .to_owned(),
+        browser.browser_call("Browser.getVersion", Value::Null, Duration::from_secs(12))?;
+        let target_options = if can_show_window {
+            json!({"url":"about:blank","newWindow":true,"windowState":"minimized","focus":false})
+        } else {
+            json!({"url":"about:blank","hidden":true,"background":true})
         };
-        browser.session = browser.wire.call(
+        let target = browser.browser_call(
+            "Target.createTarget",
+            target_options,
+            Duration::from_secs(6),
+        )?;
+        if can_show_window {
+            native::edge_visibility(browser.process.pid, false);
+        }
+        let target = target["targetId"].as_str().ok_or_else(|| {
+            io::Error::other(tr("Edge did not open a tab.", "Edge не открыл вкладку."))
+        })?;
+        browser.session = browser.browser_call(
             "Target.attachToTarget",
             json!({"targetId":target,"flatten":true}),
-            None,
             Duration::from_secs(6),
         )?["sessionId"]
             .as_str()
@@ -442,19 +461,36 @@ impl Browser {
                 ))
             })?
             .to_owned();
-        for _ in 0..10 {
-            if native::edge_visibility(browser.process.pid, false) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
         browser.call("Page.navigate", json!({"url":url}))?;
         Ok(browser)
+    }
+
+    fn browser_call(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+    ) -> io::Result<Value> {
+        self.wire
+            .call(method, params, None, timeout)
+            .map_err(|error| self.with_exit_code(error))
+    }
+
+    fn with_exit_code(&self, mut error: io::Error) -> io::Error {
+        if let Some(failure) = error
+            .get_mut()
+            .and_then(|cause| cause.downcast_mut::<ConnectionFailure>())
+        {
+            let wait = if failure.timed_out { 0 } else { 250 };
+            failure.edge_exit_code = self.process.exit_code(wait);
+        }
+        error
     }
 
     fn call(&mut self, method: &'static str, params: Value) -> io::Result<Value> {
         self.wire
             .call(method, params, Some(&self.session), Duration::from_secs(6))
+            .map_err(|error| self.with_exit_code(error))
     }
 
     fn inspect(&mut self, operation: &str, value: Option<&str>) -> io::Result<Value> {
@@ -476,6 +512,25 @@ impl Drop for Browser {
         // This path is created exclusively by this Browser instance.
         let _ = fs::remove_dir_all(&self.cache);
     }
+}
+
+pub fn check_edge(can_show_window: bool) -> io::Result<()> {
+    let mut browser = Browser::open("about:blank", can_show_window)?;
+    let reply = browser.call(
+        "Runtime.evaluate",
+        json!({"expression":"1+1","returnByValue":true}),
+    )?;
+    if reply.pointer("/result/value").and_then(Value::as_u64) != Some(2) {
+        return Err(io::Error::other("Edge did not evaluate a blank page."));
+    }
+    let state = native::edge_window_visible(browser.process.pid);
+    if state != can_show_window.then_some(false) {
+        return Err(io::Error::other(format!(
+            "Unexpected Edge window state: {state:?} (manual sign-in: {can_show_window})."
+        )));
+    }
+    println!("Edge DevTools connected and the browser window state matched the sign-in mode.");
+    Ok(())
 }
 
 fn auth_url(url: &str) -> bool {
@@ -510,7 +565,8 @@ fn browser_login(
     cancel: &Cancellation,
     report: Option<&dyn Fn(&str)>,
 ) -> io::Result<()> {
-    let mut browser = retry_connection(cancel, || Browser::open(url))?;
+    cancel.check()?;
+    let mut browser = Browser::open(url, report.is_some())?;
     let mut attempted = Vec::with_capacity(5);
     let mut deadline = Instant::now() + Duration::from_secs(45);
     let mut progress = Instant::now();

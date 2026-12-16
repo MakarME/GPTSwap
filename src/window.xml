@@ -7,6 +7,7 @@
       <HeaderBar Name="header" Height="38">
         <HBox Spacing="6" Slot.Padding="12,0">
           <Button Name="accountsTab" Text="@accounts" OnClicked="accounts"/>
+          <Button Name="statsTab" Text="@stats" OnClicked="stats"/>
           <Button Name="settingsTab" Text="@settings_tab" OnClicked="settings"/>
         </HBox>
       </HeaderBar>
@@ -28,6 +29,50 @@
           <Button Name="edit" Text="@edit" OnClicked="edit"/>
           <Button Name="switch" Text="@switch" Style="Primary" OnClicked="switch"/>
         </HBox>
+      </VBox>
+      <VBox Name="statsPane" Slot.Fill="1" Slot.Padding="20,14,20,14" Spacing="11">
+        <HBox Spacing="7">
+          <Label Text="@stats_title" FontSize="22" Slot.Fill="1" Slot.VAlign="Center"/>
+          <ComboBox Name="statsAccount" Width="195" AccessibleName="@account" OnChanged="stats-account"/>
+          <Button Name="statsDay" Text="@stats_day" OnClicked="stats-day"/>
+          <Button Name="statsWeek" Text="@stats_week" OnClicked="stats-week"/>
+          <Button Name="statsMonth" Text="@stats_month" OnClicked="stats-month"/>
+        </HBox>
+        <ScrollBox Slot.Fill="1">
+          <VBox Spacing="10">
+            <Custom Name="statsSummary" Height="83" AccessibleName="@stats_title"/>
+            <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,9,13,7">
+              <VBox Spacing="4">
+                <HBox Spacing="13">
+                  <Label Text="@stats_trend" FontSize="16" Slot.Fill="1"/>
+                  <Label Name="statsLegendFive" Text="@stats_legend_five" FontSize="12"/>
+                  <Label Name="statsLegendWeek" Text="@stats_legend_week" FontSize="12"/>
+                  <Checkbox Name="statsUsed" Text="@stats_used" Style="Switch" OnChanged="stats-metric"
+                            Slot.VAlign="Center" Tooltip="@stats_used_hint"/>
+                </HBox>
+                <Custom Name="statsTrend" Height="143" AccessibleName="@stats_trend"/>
+                <Label Name="statsTrendNote" TextColor="#A4B5AA" FontSize="11"/>
+              </VBox>
+            </Border>
+            <HBox Spacing="10">
+              <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="12,9" Slot.Fill="1.2">
+                <VBox Spacing="5">
+                  <Label Text="@stats_breakdown" FontSize="15"/>
+                  <Custom Name="statsBreakdown" Height="56" AccessibleName="@stats_breakdown"/>
+                </VBox>
+              </Border>
+              <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="12,9" Slot.Fill="1">
+                <VBox Spacing="5">
+                  <Label Text="@stats_lowest" FontSize="15"/>
+                  <Label Name="statsHeatNote" TextColor="#A4B5AA" FontSize="11"/>
+                  <Custom Name="statsHeat" Height="45" AccessibleName="@stats_lowest"/>
+                  <Label Name="statsReset" TextColor="#A4B5AA" FontSize="11" Wrap="true"/>
+                </VBox>
+              </Border>
+            </HBox>
+            <Label Name="statsStorage" TextColor="#EEAD88" FontSize="11" Wrap="true"/>
+          </VBox>
+        </ScrollBox>
       </VBox>
       <VBox Name="editor" Slot.Fill="1" Slot.Padding="20,18,20,20" Spacing="11">
         <Label Name="editTitle" Text="@account" FontSize="22"/>

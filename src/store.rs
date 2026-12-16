@@ -1,6 +1,6 @@
 use crate::i18n::local_format;
 use crate::i18n::tr;
-use crate::{crypto, i18n::Language, model::Account};
+use crate::{crypto, i18n::Language, model::Account, usage_history::History};
 use std::{
     env, fs,
     io::{self, Write},
@@ -57,6 +57,22 @@ pub fn save_preferences(root: &Path, preferences: Preferences) -> io::Result<()>
     write_atomic(
         &root.join("settings.json"),
         &serde_json::to_vec(&preferences)?,
+    )
+}
+
+pub fn load_usage_history(root: &Path) -> io::Result<History> {
+    match read(&root.join("usage-history.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(History::default()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_usage_history(root: &Path, history: &History) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    write_atomic(
+        &root.join("usage-history.json"),
+        &serde_json::to_vec(history)?,
     )
 }
 

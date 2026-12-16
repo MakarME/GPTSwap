@@ -1,5 +1,17 @@
 key,en,ru
 accounts,Accounts,Аккаунты
+stats,Statistics,Статистика
+stats_title,Quota statistics,Статистика лимитов
+stats_day,24 h,24 ч
+stats_week,7 days,7 дней
+stats_month,30 days,30 дней
+stats_trend,Quota history,История лимитов
+stats_used,Used,Потрачено
+stats_used_hint,Show used quota as a percentage,Показать долю использованного лимита
+stats_legend_five,●  5 hours,●  5 часов
+stats_legend_week,●  Week,●  Неделя
+stats_breakdown,Latest by account,Последние данные по аккаунтам
+stats_lowest,Lowest 5-hour balance,Минимум за 5 часов
 settings_tab,⚙  Settings,⚙  Настройки
 settings,Settings,Настройки
 check_all,Check all,Пингануть все

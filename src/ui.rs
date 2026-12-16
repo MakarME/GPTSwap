@@ -34,7 +34,10 @@ use windows_sys::Win32::{
 mod automation;
 #[path = "ui_settings.rs"]
 mod settings;
+#[path = "ui_stats.rs"]
+mod statistics;
 use settings::UpdateState;
+use statistics::{Range as StatsRange, Stats};
 
 const MAIN_XML: &str = include_str!("window.xml");
 const LIQUID_INTERVAL: f64 = 1.0 / 30.0;
@@ -59,12 +62,17 @@ fn account_headers() -> [&'static str; 5] {
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
     Accounts,
+    Stats,
     Editor,
     Settings,
 }
 
 enum Action {
     Accounts,
+    Stats,
+    StatsAccount,
+    StatsMetric,
+    StatsRange(StatsRange),
     Settings,
     TraySetting,
     StartupSetting,
@@ -200,6 +208,7 @@ struct App {
     table: Rid,
     dir: PathBuf,
     accounts: Vec<Account>,
+    stats: Stats,
     active: Option<String>,
     selection: Option<String>,
     order: Vec<String>,
@@ -376,6 +385,12 @@ pub fn run(
     let (tx, rx) = mpsc::channel();
     for (name, factory) in [
         ("accounts", (|| Action::Accounts) as fn() -> Action),
+        ("stats", || Action::Stats),
+        ("stats-account", || Action::StatsAccount),
+        ("stats-metric", || Action::StatsMetric),
+        ("stats-day", || Action::StatsRange(StatsRange::Day)),
+        ("stats-week", || Action::StatsRange(StatsRange::Week)),
+        ("stats-month", || Action::StatsRange(StatsRange::Month)),
         ("settings", || Action::Settings),
         ("tray-setting", || Action::TraySetting),
         ("startup-setting", || Action::StartupSetting),
@@ -448,6 +463,7 @@ pub fn run(
     let mut app = App {
         root,
         table,
+        stats: Stats::load(&dir, &accounts, model::now()),
         dir,
         accounts,
         active: None,
@@ -477,6 +493,7 @@ pub fn run(
         update: UpdateState::Unchecked,
         auto_switch: AutoSwitchEpisode::default(),
     };
+    app.bind_stats();
     unsafe {
         Rtable_set_virtual_rows(table, 0, Some(cell_text), app.cells_pointer());
         Rtable_set_cell_color_callback(table, Some(cell_color), app.cells_pointer());
@@ -1019,8 +1036,12 @@ impl App {
             self.set_field("backupConfirm", "");
         }
         self.pane = pane;
+        if pane == Pane::Stats {
+            self.show_stats();
+        }
         for (mode, name) in [
             (Pane::Accounts, "accountsPane"),
+            (Pane::Stats, "statsPane"),
             (Pane::Editor, "editor"),
             (Pane::Settings, "settingsPane"),
         ] {
@@ -1033,6 +1054,7 @@ impl App {
         }
         for (mode, name) in [
             (Pane::Accounts, "accountsTab"),
+            (Pane::Stats, "statsTab"),
             (Pane::Settings, "settingsTab"),
         ] {
             unsafe {
@@ -1058,6 +1080,10 @@ impl App {
 
     fn render(&mut self) {
         let now = model::now();
+        if self.pane == Pane::Stats {
+            self.render_stats(now);
+            return;
+        }
         self.selection = self.selected_key();
         let mut accounts: Vec<_> = self.accounts.iter().collect();
         match self.sort {
@@ -1583,6 +1609,7 @@ impl App {
 
     fn snapshot(&mut self, key: &str, mut usage: Usage, background: bool) {
         if let Some(account) = self.accounts.iter_mut().find(|a| a.key() == key) {
+            self.stats.observe(&self.dir, key, &usage);
             if let Some(old) = &account.usage {
                 usage.five_hour = usage.five_hour.or(old.five_hour);
                 usage.weekly = usage.weekly.or(old.weekly);
@@ -1864,6 +1891,10 @@ impl App {
                 ));
             }
             Action::Accounts => self.pane(Pane::Accounts),
+            Action::Stats => self.pane(Pane::Stats),
+            Action::StatsAccount => self.stats_account_changed(),
+            Action::StatsMetric => self.stats_metric_changed(),
+            Action::StatsRange(range) => self.stats_range_changed(range),
             Action::Settings => {
                 self.pane(Pane::Settings);
                 if matches!(self.update, UpdateState::Unchecked) {
