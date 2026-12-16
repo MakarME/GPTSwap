@@ -9,6 +9,10 @@ use crate::{
 use raven::*;
 use std::{cell::RefCell, ffi::c_void, io, path::Path, ptr::null_mut};
 
+#[path = "ui_subscriptions.rs"]
+mod subscriptions;
+use subscriptions::Panel as PlanPanel;
+
 const FIVE: Color = (0.37, 0.90, 0.62);
 const WEEK: Color = (0.50, 0.74, 1.0);
 const WHITE: Color = (0.91, 0.96, 0.93);
@@ -100,6 +104,8 @@ pub(super) struct Stats {
     account: Option<String>,
     account_choices: Vec<(String, String)>,
     view: Box<RefCell<Dashboard>>,
+    plan_view: Box<RefCell<PlanPanel>>,
+    show_plans: bool,
     refresh: bool,
     last_minute: Option<u64>,
 }
@@ -133,6 +139,9 @@ struct Row {
 }
 
 impl Stats {
+    pub(super) fn invalidate(&mut self) {
+        self.refresh = true;
+    }
     pub(super) fn load(dir: &Path, accounts: &[Account], now: u64) -> Self {
         let (mut history, load_error) = match store::load_usage_history(dir) {
             Ok(history) => (history, None),
@@ -156,6 +165,8 @@ impl Stats {
             account: None,
             account_choices: Vec::new(),
             view: Box::default(),
+            plan_view: Box::default(),
+            show_plans: false,
             refresh: true,
             last_minute: None,
         }
@@ -180,6 +191,7 @@ impl Stats {
 
 impl App {
     pub(super) fn bind_stats(&self) {
+        self.bind_subscription_stats();
         let state = std::ptr::from_ref(self.stats.view.as_ref())
             .cast_mut()
             .cast::<c_void>();
@@ -226,6 +238,7 @@ impl App {
 
     pub(super) fn show_stats(&mut self) {
         self.stats.refresh = true;
+        self.stats_view_changed(self.stats.show_plans);
         let mut choices: Vec<_> = self
             .accounts
             .iter()
@@ -268,6 +281,10 @@ impl App {
                     .is_none_or(|key| *key == a.key())
             })
             .collect();
+        if self.stats.show_plans {
+            self.render_subscription_stats(&accounts, now);
+            return;
+        }
         let used = self.checked("statsUsed");
         let mut dash = Dashboard::build(&accounts, self.active.as_deref(), &self.stats, now);
         if used {
@@ -499,14 +516,18 @@ impl Draw {
 
 unsafe extern "C" fn summary(_: Rid, painter: *mut RPainter, w: f32, h: f32, data: *mut c_void) {
     let state = unsafe { &*data.cast::<RefCell<Dashboard>>() }.borrow();
-    let draw = Draw(painter);
+    paint_cards(
+        &Draw(painter),
+        w,
+        h,
+        &state.cards,
+        [FIVE, WEEK, (0.63, 0.90, 0.69)],
+    );
+}
+
+fn paint_cards(draw: &Draw, w: f32, h: f32, cards: &[Card; 3], colors: [Color; 3]) {
     let width = (w - 20.0) / 3.0;
-    for (i, (card, color)) in state
-        .cards
-        .iter()
-        .zip([FIVE, WEEK, (0.63, 0.90, 0.69)])
-        .enumerate()
-    {
+    for (i, (card, color)) in cards.iter().zip(colors).enumerate() {
         let x = i as f32 * (width + 10.0);
         draw.rect([x, 0.0], [width, h], 12.0, GRID, 1.0);
         draw.rect(
@@ -518,7 +539,14 @@ unsafe extern "C" fn summary(_: Rid, painter: *mut RPainter, w: f32, h: f32, dat
         );
         draw.rect([x + 13.0, 14.0], [5.0, 5.0], 2.0, color, 1.0);
         draw.text(x + 25.0, 9.0, 12.0, card.title, MUTED);
-        draw.text(x + 13.0, 25.0, 26.0, &card.value, WHITE);
+        let font_size = if card.value.chars().count() > 16 {
+            17.0
+        } else {
+            26.0
+        };
+        draw.clip(x + 13.0, 25.0, width - 63.0, 30.0, || {
+            draw.text(x + 13.0, 25.0, font_size, &card.value, WHITE);
+        });
         draw.clip(x + 13.0, 55.0, width - 57.0, 22.0, || {
             draw.text(x + 13.0, 58.0, 11.0, &card.detail, MUTED)
         });

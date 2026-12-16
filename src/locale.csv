@@ -1,7 +1,13 @@
 key,en,ru
 accounts,Accounts,Аккаунты
 stats,Statistics,Статистика
-stats_title,Quota statistics,Статистика лимитов
+stats_title,Statistics,Статистика
+stats_limits,Quota,Лимиты
+stats_plans,Subscriptions,Подписки
+stats_plan_timeline,Subscription timeline,Лента подписки
+stats_plan_accounts,Subscriptions by account,Подписки по аккаунтам
+plan_expected,End date shown by provider,Дата окончания на сайте
+plan_expected_hint,Optional · copy the end date from Billing. The status still follows the confirmed plan.,Необязательно · дата из раздела оплаты. Статус меняется по результатам проверки.
 stats_day,24 h,24 ч
 stats_week,7 days,7 дней
 stats_month,30 days,30 дней

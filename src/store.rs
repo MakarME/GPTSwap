@@ -464,6 +464,13 @@ pub fn merge(target: &mut Vec<Account>, accounts: Vec<Account>) {
             {
                 account.usage = old.usage.take();
             }
+            if old.subscription.current().map(|p| p.last)
+                >= account.subscription.current().map(|p| p.last)
+            {
+                let expected = account.subscription.expected_end;
+                account.subscription = std::mem::take(&mut old.subscription);
+                account.subscription.expected_end = account.subscription.expected_end.or(expected);
+            }
             *old = account;
         } else {
             target.push(account);
@@ -529,13 +536,23 @@ mod tests {
 
     #[test]
     fn dpapi_snapshot_recovers_after_invalid_primary() {
+        use crate::subscription::{Observation, Plan};
         let root = std::env::temp_dir().join(format!("gptswap-store-test-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let original = Account {
+        let mut original = Account {
             email: "example@example.test".to_owned(),
             password: "local test secret".to_owned(),
             ..Default::default()
         };
+        original.subscription.expected_end = Some("2026-12-10".parse().unwrap());
+        original.subscription.observe(Observation {
+            plan: Plan::Plus,
+            at: 100,
+        });
+        original.subscription.observe(Observation {
+            plan: Plan::Free,
+            at: 200,
+        });
         let result = (|| -> io::Result<()> {
             save(&root, &[original], true)?;
             assert!(!load(&root)?.1);
@@ -543,6 +560,9 @@ mod tests {
             let (accounts, recovered) = load(&root)?;
             assert!(recovered);
             assert_eq!(accounts[0].password, "local test secret");
+            let (paid, free) = accounts[0].subscription.last_loss().unwrap();
+            assert_eq!((paid.last, free.first), (100, 200));
+            assert_eq!(free.expected_end.unwrap().to_string(), "2026-12-10");
             Ok(())
         })();
         fs::remove_dir_all(root).unwrap();

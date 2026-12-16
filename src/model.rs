@@ -11,6 +11,7 @@ pub struct Account {
     pub secret: String,
     pub thread: String,
     pub usage: Option<Usage>,
+    pub subscription: crate::subscription::Subscription,
 }
 
 impl Account {
@@ -56,10 +57,7 @@ pub fn now() -> u64 {
 
 impl Usage {
     pub fn from_rpc(reply: &Value, checked_at: u64) -> Option<Self> {
-        let main = reply
-            .pointer("/rateLimitsByLimitId/codex")
-            .filter(|v| v.is_object())
-            .unwrap_or(&reply["rateLimits"]);
+        let main = codex_quota(reply);
         if main["limitId"].as_str().is_some_and(|id| id != "codex") {
             return None;
         }
@@ -140,6 +138,13 @@ impl Usage {
             })
             .fold(next_age, u64::min)
     }
+}
+
+pub fn codex_quota(reply: &Value) -> &Value {
+    reply
+        .pointer("/rateLimitsByLimitId/codex")
+        .filter(|v| v.is_object())
+        .unwrap_or(&reply["rateLimits"])
 }
 
 pub fn best_for_swap<'a>(

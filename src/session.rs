@@ -3,7 +3,9 @@ use crate::i18n::tr;
 use crate::{
     crypto,
     model::{self, Account, Usage},
-    native, store, task_resume,
+    native, store,
+    subscription::{Observation, Plan},
+    task_resume,
 };
 use serde_json::{Value, json};
 use std::{
@@ -359,25 +361,56 @@ impl Server {
             .call(method, params, None, Duration::from_secs(15))
     }
 
-    fn email(&mut self) -> io::Result<Option<String>> {
+    fn identity(&mut self) -> io::Result<Identity> {
         let value = self.call("account/read", json!({"refreshToken": false}))?;
         let account = &value["account"];
-        Ok(account["type"]
+        let email = account["type"]
             .as_str()
             .filter(|t| *t == "chatgpt")
             .and_then(|_| account["email"].as_str())
-            .map(str::to_lowercase))
-    }
-
-    fn limits(&mut self) -> io::Result<Usage> {
-        let reply = self.call("account/rateLimits/read", Value::Null)?;
-        Usage::from_rpc(&reply, model::now()).ok_or_else(|| {
-            io::Error::other(tr(
-                "Codex did not return quota details.",
-                "Codex не вернул лимиты.",
-            ))
+            .map(str::to_lowercase);
+        Ok(Identity {
+            plan: email
+                .as_ref()
+                .and_then(|_| Plan::parse(&account["planType"])),
+            email,
         })
     }
+
+    fn check(&mut self, fresh_login_plan: Option<Plan>) -> AccountCheck {
+        let mut plan = fresh_login_plan;
+        let limits = self
+            .call("account/rateLimits/read", Value::Null)
+            .and_then(|reply| {
+                let quota = model::codex_quota(&reply);
+                if quota["limitId"].as_str().is_none_or(|id| id == "codex") {
+                    plan = Plan::parse(&quota["planType"]).or(plan);
+                }
+                Usage::from_rpc(&reply, model::now()).ok_or_else(|| {
+                    io::Error::other(tr(
+                        "Codex did not return quota details.",
+                        "Codex не вернул лимиты.",
+                    ))
+                })
+            });
+        AccountCheck {
+            subscription: plan.map(|plan| Observation {
+                plan,
+                at: model::now(),
+            }),
+            limits,
+        }
+    }
+}
+
+struct Identity {
+    email: Option<String>,
+    plan: Option<Plan>,
+}
+
+pub struct AccountCheck {
+    pub subscription: Option<Observation>,
+    pub limits: io::Result<Usage>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -684,7 +717,7 @@ fn authenticate(
     account: &Account,
     cancel: &Cancellation,
     report: Option<&dyn Fn(&str)>,
-) -> io::Result<()> {
+) -> io::Result<Option<Plan>> {
     cancel.check()?;
     let response = server.call(
         "account/login/start",
@@ -707,34 +740,37 @@ fn authenticate(
         let _ = server.call("account/login/cancel", json!({"loginId":id}));
     }
     result?;
-    if server.email()?.as_deref() != Some(account.key().as_str()) {
+    let identity = server.identity()?;
+    if identity.email.as_deref() != Some(account.key().as_str()) {
         return Err(io::Error::other(tr(
             "OpenAI signed in to a different account.",
             "OpenAI вернул другой аккаунт.",
         )));
     }
-    Ok(())
+    Ok(identity.plan)
 }
 
-pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Option<Usage>)> {
+pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Option<AccountCheck>)> {
     let mut server = Server::start(false)?;
-    let email = server.email()?;
-    let usage = if email
+    let email = server.identity()?.email;
+    let check = if email
         .as_ref()
         .is_some_and(|email| registered.contains(email))
     {
-        server.limits().ok()
+        // Account metadata may be cached in Desktop's credentials. Only record
+        // a plan from the live response unless we just authenticated this account.
+        Some(server.check(None))
     } else {
         None
     };
-    Ok((email, usage))
+    Ok((email, check))
 }
 
-pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<Usage> {
+pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<AccountCheck> {
     let mut server = retry_connection(cancel, || Server::start(true))?;
-    authenticate(&mut server, account, cancel, None)?;
+    let plan = authenticate(&mut server, account, cancel, None)?;
     cancel.check()?;
-    server.limits()
+    Ok(server.check(plan))
 }
 
 pub fn switch(
@@ -744,27 +780,27 @@ pub fn switch(
     retry_quota_chats: bool,
     allow_phone: bool,
     status: &dyn Fn(&str),
-    save: &dyn Fn(Usage),
+    save: &dyn Fn(AccountCheck),
 ) -> io::Result<SwitchOutcome> {
     cancel.check()?;
     let quota_since = retry_quota_chats
         .then(|| crate::model::now().saturating_sub(task_resume::RECENT_QUOTA_SECONDS));
     let (mut server, email) = retry_connection(cancel, || {
         let mut server = Server::start(false)?;
-        let email = server.email()?;
+        let email = server.identity()?.email;
         Ok((server, email))
     })?;
     let changed = email.as_deref() != Some(account.key().as_str());
-    if changed {
-        authenticate(&mut server, account, cancel, allow_phone.then_some(status))?;
-    }
+    let plan = if changed {
+        authenticate(&mut server, account, cancel, allow_phone.then_some(status))?
+    } else {
+        None
+    };
     cancel.check()?;
     status(tr(CHECKING_LIMITS[0], CHECKING_LIMITS[1]));
-    let usage = server.limits().ok();
-    let checked = usage.is_some();
-    if let Some(usage) = usage {
-        save(usage);
-    }
+    let check = server.check(plan);
+    let checked = check.limits.is_ok();
+    save(check);
     drop(server);
     let tasks = if reopen_interrupted_chats || retry_quota_chats {
         task_resume::before_switch(reopen_interrupted_chats, quota_since).map(Some)

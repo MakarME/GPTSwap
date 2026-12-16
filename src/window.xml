@@ -34,11 +34,18 @@
         <HBox Spacing="7">
           <Label Text="@stats_title" FontSize="22" Slot.Fill="1" Slot.VAlign="Center"/>
           <ComboBox Name="statsAccount" Width="195" AccessibleName="@account" OnChanged="stats-account"/>
-          <Button Name="statsDay" Text="@stats_day" OnClicked="stats-day"/>
-          <Button Name="statsWeek" Text="@stats_week" OnClicked="stats-week"/>
-          <Button Name="statsMonth" Text="@stats_month" OnClicked="stats-month"/>
         </HBox>
-        <ScrollBox Slot.Fill="1">
+        <HBox Spacing="7">
+          <Button Name="statsLimitsTab" Text="@stats_limits" OnClicked="stats-limits"/>
+          <Button Name="statsPlansTab" Text="@stats_plans" OnClicked="stats-plans"/>
+          <Label Slot.Fill="1"/>
+          <HBox Name="statsPeriods" Spacing="7">
+            <Button Name="statsDay" Text="@stats_day" OnClicked="stats-day"/>
+            <Button Name="statsWeek" Text="@stats_week" OnClicked="stats-week"/>
+            <Button Name="statsMonth" Text="@stats_month" OnClicked="stats-month"/>
+          </HBox>
+        </HBox>
+        <ScrollBox Name="quotaStatsBody" Slot.Fill="1">
           <VBox Spacing="10">
             <Custom Name="statsSummary" Height="83" AccessibleName="@stats_title"/>
             <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,9,13,7">
@@ -73,6 +80,25 @@
             <Label Name="statsStorage" TextColor="#EEAD88" FontSize="11" Wrap="true"/>
           </VBox>
         </ScrollBox>
+        <ScrollBox Name="planStatsBody" Slot.Fill="1">
+          <VBox Spacing="10">
+            <Custom Name="planSummary" Height="83" AccessibleName="@stats_plans"/>
+            <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,10">
+              <VBox Spacing="5">
+                <Label Name="planDetailTitle" FontSize="16"/>
+                <Label Name="planDetailHint" FontSize="12" TextColor="#A4B5AA" Wrap="true"/>
+                <Custom Name="planTimeline" Height="84" AccessibleName="@stats_plan_timeline"/>
+                <Label Name="planPreviousLoss" FontSize="11" TextColor="#A4B5AA" Wrap="true"/>
+              </VBox>
+            </Border>
+            <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,10">
+              <VBox Spacing="5">
+                <Label Text="@stats_plan_accounts" FontSize="16"/>
+                <Custom Name="planRows" Height="70" AccessibleName="@stats_plan_accounts"/>
+              </VBox>
+            </Border>
+          </VBox>
+        </ScrollBox>
       </VBox>
       <VBox Name="editor" Slot.Fill="1" Slot.Padding="20,18,20,20" Spacing="11">
         <Label Name="editTitle" Text="@account" FontSize="22"/>
@@ -80,6 +106,10 @@
         <HBox Spacing="12">
           <VBox Slot.Fill="1" Spacing="4"><Label Text="@password"/><TextInput Name="password" Password="true"/></VBox>
           <VBox Slot.Fill="1" Spacing="4"><Label Text="@totp"/><TextInput Name="secret" Password="true" Placeholder="AHGFJASHJFHJ"/></VBox>
+        </HBox>
+        <HBox Spacing="10">
+          <Label Text="@plan_expected" Slot.VAlign="Center"/>
+          <TextInput Name="expectedPlanEnd" Width="136" Placeholder="YYYY-MM-DD" AccessibleName="@plan_expected" Tooltip="@plan_expected_hint"/>
         </HBox>
         <Label Name="editStatus" TextColor="#E88983" Slot.Fill="1"/>
         <HBox Spacing="8"><Label Slot.Fill="1"/><Button Text="@back" OnClicked="accounts"/><Button Text="@save" Style="Primary" OnClicked="save"/></HBox>

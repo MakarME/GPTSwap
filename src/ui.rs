@@ -6,8 +6,9 @@ use crate::{
     mcp_pipe,
     model::{self, Account, Usage},
     native,
-    session::{self, Cancellation},
+    session::{self, AccountCheck, Cancellation},
     store::{self, Preferences},
+    subscription::Date,
     task_resume, update,
 };
 use raven::*;
@@ -44,14 +45,15 @@ const LIQUID_INTERVAL: f64 = 1.0 / 30.0;
 const ACCOUNT_NOTICE_TAG: &str = "account:";
 type Expired = [Option<u64>; 2];
 struct CellRow {
-    values: [CString; 5],
+    values: [CString; 6],
     active: bool,
 }
 type TableRows = RefCell<Vec<CellRow>>;
 
-fn account_headers() -> [&'static str; 5] {
+fn account_headers() -> [&'static str; 6] {
     [
         tr("Account", "Аккаунт"),
+        tr("Plan", "Тариф"),
         tr("5 hours", "5 часов"),
         tr("Week", "Неделя"),
         tr("Resets", "Сбросы"),
@@ -72,6 +74,7 @@ enum Action {
     Stats,
     StatsAccount,
     StatsMetric,
+    StatsPlans(bool),
     StatsRange(StatsRange),
     Settings,
     TraySetting,
@@ -109,6 +112,7 @@ enum Action {
 #[repr(i32)]
 enum SortColumn {
     Account,
+    Plan,
     FiveHour,
     Weekly,
     Resets,
@@ -119,6 +123,7 @@ impl SortColumn {
     fn from_index(column: i32) -> Option<Self> {
         [
             Self::Account,
+            Self::Plan,
             Self::FiveHour,
             Self::Weekly,
             Self::Resets,
@@ -165,11 +170,11 @@ impl Request {
 enum Event {
     Action(Action),
     Progress(String),
-    Snapshot(String, Usage),
-    Active(io::Result<(Option<String>, Option<Usage>)>),
-    Inactive(String, Expired, io::Result<Usage>),
+    Snapshot(String, AccountCheck),
+    Active(io::Result<(Option<String>, Option<AccountCheck>)>),
+    Inactive(String, Expired, io::Result<AccountCheck>),
     Switched(String, bool, io::Result<session::SwitchOutcome>),
-    PingResult(String, io::Result<Usage>),
+    PingResult(String, io::Result<AccountCheck>),
     PingFinished(String),
     Mcp(Value, mpsc::SyncSender<Value>, Instant),
     UpdateChecked(io::Result<Option<update::Release>>),
@@ -221,6 +226,8 @@ struct App {
     active_checked: bool,
     clock: u64,
     retries: HashMap<String, Recheck>,
+    plan_retries: HashMap<String, Instant>,
+    next_plan_job: Instant,
     job: Option<Running>,
     queued: Option<Request>,
     retry_switch_at: Instant,
@@ -388,6 +395,8 @@ pub fn run(
         ("stats", || Action::Stats),
         ("stats-account", || Action::StatsAccount),
         ("stats-metric", || Action::StatsMetric),
+        ("stats-limits", || Action::StatsPlans(false)),
+        ("stats-plans", || Action::StatsPlans(true)),
         ("stats-day", || Action::StatsRange(StatsRange::Day)),
         ("stats-week", || Action::StatsRange(StatsRange::Week)),
         ("stats-month", || Action::StatsRange(StatsRange::Month)),
@@ -450,7 +459,7 @@ pub fn run(
         Rtable_set_sort_callback(table, Some(header_sort), events);
         for (index, (name, width)) in account_headers()
             .into_iter()
-            .zip([267., 135., 135., 78., 119.])
+            .zip([185., 94., 115., 115., 63., 108.])
             .enumerate()
         {
             Rtable_add_column(table, c(name).as_ptr(), width);
@@ -478,6 +487,8 @@ pub fn run(
         active_checked: false,
         clock: 0,
         retries: HashMap::new(),
+        plan_retries: HashMap::new(),
+        next_plan_job: Instant::now() + Duration::from_secs(5 * 60),
         job: None,
         queued: None,
         retry_switch_at: Instant::now(),
@@ -710,7 +721,7 @@ fn run_ping(
     cancel: &Cancellation,
     tx: &mpsc::Sender<Event>,
 ) {
-    let (active, mut active_usage) = if cancel.is_cancelled() {
+    let (active, mut active_check) = if cancel.is_cancelled() {
         (None, None)
     } else {
         session::active_limits(keys).unwrap_or_default()
@@ -720,7 +731,7 @@ fn run_ping(
         cancel,
         |account, key| {
             if active.as_deref() == Some(key) {
-                active_usage.take().ok_or_else(|| {
+                active_check.take().ok_or_else(|| {
                     io::Error::other(tr(
                         "Codex did not return the active account's limits.",
                         "Codex не вернул лимиты активного аккаунта.",
@@ -737,7 +748,7 @@ fn run_ping(
 fn check_accounts(
     accounts: &[Account],
     cancel: &Cancellation,
-    mut check: impl FnMut(&Account, &str) -> io::Result<Usage>,
+    mut check: impl FnMut(&Account, &str) -> io::Result<AccountCheck>,
     mut report: impl FnMut(Event),
 ) {
     let mut succeeded = 0;
@@ -756,7 +767,7 @@ fn check_accounts(
         )));
         let key = account.key();
         let result = check(account, &key);
-        match &result {
+        match result.as_ref().and_then(|check| check.limits.as_ref()) {
             Ok(_) => succeeded += 1,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
             Err(error) => {
@@ -1027,7 +1038,7 @@ impl App {
 
     fn pane(&mut self, pane: Pane) {
         if self.pane == Pane::Editor && pane != Pane::Editor {
-            for field in ["email", "password", "secret"] {
+            for field in ["email", "password", "secret", "expectedPlanEnd"] {
                 self.set_field(field, "");
             }
         }
@@ -1099,6 +1110,15 @@ impl App {
                 accounts.sort_by_cached_key(|a| Reverse(a.name().to_lowercase()))
             }
             SortColumn::Account => accounts.sort_by_cached_key(|a| a.name().to_lowercase()),
+            SortColumn::Plan => accounts.sort_by_cached_key(|a| {
+                let plan = a.subscription.current().map(|p| p.plan.name());
+                let rank = plan.unwrap_or_default();
+                (
+                    plan.is_none(),
+                    (!self.descending).then_some(rank),
+                    self.descending.then_some(Reverse(rank)),
+                )
+            }),
             SortColumn::Resets => accounts.sort_by_key(|a| {
                 optional_sort_key(
                     a.usage.as_ref().and_then(|u| u.saved_resets).map(u64::from),
@@ -1139,6 +1159,11 @@ impl App {
             };
             let cells = [
                 if active { format!("●  {name}") } else { name },
+                account
+                    .subscription
+                    .current()
+                    .map_or("—", |p| p.plan.name())
+                    .to_owned(),
                 model::describe(usage.and_then(|u| u.five_hour), now),
                 model::describe(usage.and_then(|u| u.weekly), now),
                 usage
@@ -1283,6 +1308,24 @@ impl App {
         reset.into_iter().chain(retry).min()
     }
 
+    fn plan_deadline(
+        &self,
+        account: &Account,
+        key: &str,
+        wall: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        if !self.active_checked {
+            return None;
+        }
+        let due = account.subscription.next_check();
+        let due = now.checked_add(Duration::from_secs(due.saturating_sub(wall)))?;
+        Some(
+            due.max(self.next_plan_job)
+                .max(self.plan_retries.get(key).copied().unwrap_or(now)),
+        )
+    }
+
     fn poll_deadline(&self, wall: u64, now: Instant) -> Option<Instant> {
         let lease = self.lease_deadline();
         if self.job.is_some() {
@@ -1294,18 +1337,24 @@ impl App {
         }
         let mut deadline = queued_at.map_or(self.next_active, |at| at.min(self.next_active));
         for account in &self.accounts {
-            let Some(usage) = &account.usage else {
-                continue;
-            };
             let key = account.key();
             let next = if self.active.as_ref() == Some(&key) {
-                usage
-                    .reset_times()
+                account
+                    .usage
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(Usage::reset_times)
                     .filter(|&at| at > self.clock)
                     .min()
                     .and_then(|at| now.checked_add(Duration::from_secs(at.saturating_sub(wall))))
             } else {
-                self.inactive_deadline(&key, usage, wall, now)
+                account
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| self.inactive_deadline(&key, usage, wall, now))
+                    .into_iter()
+                    .chain(self.plan_deadline(account, &key, wall, now))
+                    .min()
             };
             if let Some(next) = next {
                 deadline = deadline.min(next);
@@ -1586,16 +1635,25 @@ impl App {
         }
         for account in &self.accounts {
             let key = account.key();
-            let Some(usage) = &account.usage else {
-                continue;
-            };
-            if !self
-                .inactive_deadline(&key, usage, now, timer)
-                .is_some_and(|at| at <= timer)
-            {
+            if self.active.as_deref() == Some(&key) {
                 continue;
             }
-            let expired = usage.expired(now);
+            let quota_due = account
+                .usage
+                .as_ref()
+                .and_then(|usage| self.inactive_deadline(&key, usage, now, timer))
+                .is_some_and(|at| at <= timer);
+            let plan_due = self
+                .plan_deadline(account, &key, now, timer)
+                .is_some_and(|at| at <= timer);
+            if !quota_due && !plan_due {
+                continue;
+            }
+            let expired = account
+                .usage
+                .as_ref()
+                .map_or([None; 2], |usage| usage.expired(now));
+            self.next_plan_job = timer + Duration::from_secs(60);
             let account = account.clone();
             self.start(Job::Background, move |cancel, tx| {
                 post(
@@ -1607,9 +1665,31 @@ impl App {
         }
     }
 
-    fn snapshot(&mut self, key: &str, mut usage: Usage, background: bool) {
-        if let Some(account) = self.accounts.iter_mut().find(|a| a.key() == key) {
-            self.stats.observe(&self.dir, key, &usage);
+    fn record_check(
+        &mut self,
+        key: &str,
+        mut check: AccountCheck,
+        background: bool,
+    ) -> io::Result<()> {
+        let Some(account) = self.accounts.iter_mut().find(|a| a.key() == key) else {
+            return check.limits.map(drop);
+        };
+        let mut ended = false;
+        let mut changed = false;
+        if let Some(observation) = check.subscription {
+            self.plan_retries.remove(key);
+            let old = account.subscription.current();
+            if old.is_none_or(|period| period.last < observation.at) {
+                ended = account.subscription.observe(observation);
+                changed = true;
+                if old.is_some_and(|period| period.plan != observation.plan) {
+                    account.usage = None;
+                }
+            }
+        }
+        let mut recovered = false;
+        if let Ok(usage) = &mut check.limits {
+            self.stats.observe(&self.dir, key, usage);
             if let Some(old) = &account.usage {
                 usage.five_hour = usage.five_hour.or(old.five_hour);
                 usage.weekly = usage.weekly.or(old.weekly);
@@ -1617,38 +1697,50 @@ impl App {
             if account
                 .usage
                 .as_ref()
-                .is_some_and(|old| old == &usage || old.checked_at > usage.checked_at)
+                .is_none_or(|old| old != usage && old.checked_at <= usage.checked_at)
             {
-                return;
-            }
-            let notification = (background
-                && usage.recovered_from(account.usage.as_ref(), model::now()))
-            .then(|| {
-                local_format!(
-                    "{} · Codex quota is available again.",
-                    "{} · снова можно работать в Codex.",
-                    account.name()
-                )
-            });
-            account.usage = Some(usage);
-            self.retries.remove(key);
-            if let Err(error) = store::save(&self.dir, &self.accounts, false) {
-                self.status(&local_format!(
-                    "Could not save quota data. {error}",
-                    "Не удалось сохранить лимиты. {error}"
-                ));
-            }
-            if let Some(body) = notification {
-                self.notify(
-                    Some(key),
-                    tr(
-                        "5-hour quota is available again",
-                        "Лимит на 5 часов снова доступен",
-                    ),
-                    &body,
-                );
+                recovered =
+                    background && usage.recovered_from(account.usage.as_ref(), model::now());
+                account.usage = Some(usage.clone());
+                self.retries.remove(key);
+                changed = true;
             }
         }
+        if changed {
+            self.stats.invalidate();
+            let name = (ended || recovered).then(|| account.name().to_owned());
+            if let Err(error) = store::save(&self.dir, &self.accounts, false) {
+                self.status(&local_format!(
+                    "Could not save account data. {error}",
+                    "Не удалось сохранить данные аккаунта. {error}"
+                ));
+            }
+            if let Some(name) = name {
+                if ended {
+                    self.notify(
+                        Some(key),
+                        tr("Subscription ended", "Подписка завершилась"),
+                        &local_format!(
+                            "{name} · OpenAI reports Free.",
+                            "{name} · OpenAI сообщает тариф Free."
+                        ),
+                    );
+                } else {
+                    self.notify(
+                        Some(key),
+                        tr(
+                            "5-hour quota is available again",
+                            "Лимит на 5 часов снова доступен",
+                        ),
+                        &local_format!(
+                            "{name} · Codex quota is available again.",
+                            "{name} · снова можно работать в Codex."
+                        ),
+                    );
+                }
+            }
+        }
+        check.limits.map(drop)
     }
 
     fn event(&mut self, event: Event) {
@@ -1669,31 +1761,35 @@ impl App {
                 }
                 self.status(&message);
             }
-            Event::Snapshot(key, usage) => self.snapshot(&key, usage, false),
-            Event::PingResult(key, result) => match result {
-                Ok(usage) => self.snapshot(&key, usage, false),
-                Err(error) => {
-                    let expired = self
-                        .accounts
-                        .iter()
-                        .find(|a| a.key() == key)
-                        .and_then(|a| a.usage.as_ref())
-                        .map_or([None; 2], |u| u.expired(model::now()));
-                    let (seconds, note) = if error.kind() == io::ErrorKind::PermissionDenied {
-                        (1800, tr("Sign-in blocked", "Вход ограничен"))
-                    } else {
-                        (300, tr("Check failed", "Ошибка проверки"))
-                    };
-                    self.retries.insert(
-                        key,
-                        Recheck {
-                            expired,
-                            next: Instant::now() + Duration::from_secs(seconds),
-                            note,
-                        },
-                    );
+            Event::Snapshot(key, check) => {
+                let _ = self.record_check(&key, check, false);
+            }
+            Event::PingResult(key, result) => {
+                match result.and_then(|check| self.record_check(&key, check, false)) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        let expired = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.key() == key)
+                            .and_then(|a| a.usage.as_ref())
+                            .map_or([None; 2], |u| u.expired(model::now()));
+                        let (seconds, note) = if error.kind() == io::ErrorKind::PermissionDenied {
+                            (1800, tr("Sign-in blocked", "Вход ограничен"))
+                        } else {
+                            (300, tr("Check failed", "Ошибка проверки"))
+                        };
+                        self.retries.insert(
+                            key,
+                            Recheck {
+                                expired,
+                                next: Instant::now() + Duration::from_secs(seconds),
+                                note,
+                            },
+                        );
+                    }
                 }
-            },
+            }
             Event::PingFinished(message) => {
                 self.finish();
                 self.refresh_finished_at = Some(model::now());
@@ -1704,16 +1800,15 @@ impl App {
                 self.finish();
                 self.active_checked = true;
                 match result {
-                    Ok((email, usage)) => {
-                        let retry = usage.is_none()
-                            && self
-                                .accounts
-                                .iter()
-                                .any(|a| email.as_ref() == Some(&a.key()));
+                    Ok((email, check)) => {
+                        let mut retry = false;
+                        if let (Some(key), Some(check)) = (&email, check) {
+                            retry = self.record_check(key, check, true).is_err();
+                        }
                         self.next_active =
                             Instant::now() + Duration::from_secs(if retry { 15 } else { 60 });
-                        if let (Some(key), Some(usage)) = (&email, usage) {
-                            self.snapshot(key, usage, true);
+                        if self.active != email {
+                            self.stats.invalidate();
                         }
                         self.active = email;
                         self.mcp_verify_account();
@@ -1723,17 +1818,30 @@ impl App {
             }
             Event::Inactive(key, expired, result) => {
                 self.finish();
-                let (seconds, note) = match result {
-                    Ok(usage) => {
-                        self.snapshot(&key, usage, true);
-                        (300, "")
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                        (1800, tr("Sign-in blocked", "Вход ограничен"))
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => (15, ""),
-                    Err(_) => (300, tr("Retry later", "Повтор позже")),
-                };
+                let has_plan = result
+                    .as_ref()
+                    .is_ok_and(|check| check.subscription.is_some());
+                if !has_plan {
+                    let delay = if result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+                    {
+                        60
+                    } else {
+                        6 * 3600
+                    };
+                    self.plan_retries
+                        .insert(key.clone(), Instant::now() + Duration::from_secs(delay));
+                }
+                let (seconds, note) =
+                    match result.and_then(|check| self.record_check(&key, check, true)) {
+                        Ok(()) => (300, ""),
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                            (1800, tr("Sign-in blocked", "Вход ограничен"))
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => (15, ""),
+                        Err(_) => (300, tr("Retry later", "Повтор позже")),
+                    };
                 self.retries.insert(
                     key,
                     Recheck {
@@ -1894,6 +2002,7 @@ impl App {
             Action::Stats => self.pane(Pane::Stats),
             Action::StatsAccount => self.stats_account_changed(),
             Action::StatsMetric => self.stats_metric_changed(),
+            Action::StatsPlans(plans) => self.stats_view_changed(plans),
             Action::StatsRange(range) => self.stats_range_changed(range),
             Action::Settings => {
                 self.pane(Pane::Settings);
@@ -2164,6 +2273,13 @@ impl App {
             },
         );
         self.label("editStatus", "");
+        self.set_field(
+            "expectedPlanEnd",
+            &account
+                .subscription
+                .expected_end
+                .map_or_else(String::new, |day| day.to_string()),
+        );
         for (field, value) in [
             ("email", account.email),
             ("password", account.password),
@@ -2174,6 +2290,17 @@ impl App {
     }
 
     fn save_editor(&mut self) {
+        let field = self.field("expectedPlanEnd");
+        let expected = match (!field.trim().is_empty())
+            .then(|| field.trim().parse::<Date>())
+            .transpose()
+        {
+            Ok(date) => date,
+            Err(error) => {
+                self.label("editStatus", error);
+                return;
+            }
+        };
         let account = Account {
             email: self.field("email"),
             password: self.field("password"),
@@ -2199,16 +2326,20 @@ impl App {
             {
                 if old.key() == key {
                     account.usage = old.usage.take();
+                    account.subscription = std::mem::take(&mut old.subscription);
                 }
+                account.subscription.expected_end = expected;
                 account.label = std::mem::take(&mut old.label);
                 account.thread = std::mem::take(&mut old.thread);
                 *old = account;
             } else {
+                account.subscription.expected_end = expected;
                 accounts.push(account);
             }
             store::save(&self.dir, &accounts, true)?;
             self.accounts = accounts;
             self.retries.remove(&key);
+            self.plan_retries.remove(&key);
             self.next_active = Instant::now();
             Ok(())
         });
@@ -2230,6 +2361,7 @@ impl App {
         self.accounts = accounts;
         for key in changed {
             self.retries.remove(&key);
+            self.plan_retries.remove(&key);
         }
         self.next_active = Instant::now();
         Ok(count)
@@ -2364,7 +2496,10 @@ mod tests {
                         "Проверка входа",
                     ))
                 } else {
-                    Ok(Usage::default())
+                    Ok(AccountCheck {
+                        subscription: None,
+                        limits: Ok(Usage::default()),
+                    })
                 }
             },
             |event| match event {
@@ -2392,7 +2527,12 @@ mod tests {
         check_accounts(
             &accounts,
             &cancel,
-            |_, _| Ok(Usage::default()),
+            |_, _| {
+                Ok(AccountCheck {
+                    subscription: None,
+                    limits: Ok(Usage::default()),
+                })
+            },
             |event| match event {
                 Event::PingResult(_, Ok(_)) => {
                     checked += 1;

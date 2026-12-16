@@ -8,6 +8,7 @@ mod model;
 mod native;
 mod session;
 mod store;
+mod subscription;
 mod task_resume;
 mod ui;
 mod update;
@@ -75,8 +76,9 @@ fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Re
             let (accounts, _) = store::load(&store::directory()?)?;
             let keys: Vec<_> = accounts.iter().map(model::Account::key).collect();
             let (active, data) = session::active_limits(&keys)?;
-            println!("Active: {}; limits: {}", active.is_some(), data.is_some());
-            if active.is_some() && data.is_none() {
+            let has_limits = data.is_some_and(|check| check.limits.is_ok());
+            println!("Active: {}; limits: {}", active.is_some(), has_limits);
+            if active.is_some() && !has_limits {
                 return Err(std::io::Error::other(
                     "No quota snapshot for the registered accounts.",
                 ));
@@ -97,7 +99,7 @@ fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Re
             if before != after {
                 return Err(std::io::Error::other("Desktop identity changed."));
             }
-            let usage = result?;
+            let usage = result?.limits?;
             println!(
                 "5-hour: {}; weekly: {}; Desktop identity preserved.",
                 usage.five_hour.is_some(),
