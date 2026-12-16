@@ -17,3 +17,5 @@ claude mcp add --transport stdio --scope user gptswap -- "C:\Tools\GPTSwap\GPTSw
 | `release_account` | Free Desktop for the next task. |
 
 Save the returned `lease_id`. Wait for `ready` before starting work. Release the reservation when done. The default is 30 minutes.
+
+If a switch fails, `get_status` can show the component and step in `error_detail`.

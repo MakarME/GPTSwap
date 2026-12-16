@@ -89,12 +89,75 @@ struct Wire {
     delimiter: u8,
     next_id: u64,
     login: Option<(String, bool)>,
+    peer: &'static str,
 }
+
+#[derive(Debug)]
+struct ConnectionFailure {
+    peer: &'static str,
+    method: &'static str,
+    timed_out: bool,
+}
+
+impl std::fmt::Display for ConnectionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            peer,
+            method,
+            timed_out,
+        } = self;
+        let message = if *timed_out {
+            local_format!(
+                "No response from {peer} during {method}.",
+                "{peer} не ответил на шаге {method}."
+            )
+        } else {
+            local_format!(
+                "{peer} closed the connection during {method}.",
+                "{peer} закрыл соединение на шаге {method}."
+            )
+        };
+        formatter.write_str(&message)
+    }
+}
+
+impl std::error::Error for ConnectionFailure {}
+
+pub fn connection_detail(error: &io::Error) -> Option<String> {
+    error
+        .get_ref()?
+        .downcast_ref::<ConnectionFailure>()
+        .map(|failure| {
+            let status = if failure.timed_out {
+                "did not respond"
+            } else {
+                "disconnected"
+            };
+            format!("{} {} during {}.", failure.peer, status, failure.method)
+        })
+}
+
+fn retry_connection<T>(
+    cancel: &Cancellation,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    cancel.check()?;
+    match operation() {
+        Err(error) if connection_detail(&error).is_some() => {
+            thread::sleep(Duration::from_millis(250));
+            cancel.check()?;
+            operation()
+        }
+        result => result,
+    }
+}
+
 impl Wire {
     fn new(
         reader: impl Read + Send + 'static,
         writer: impl Write + 'static,
         delimiter: u8,
+        peer: &'static str,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -118,6 +181,7 @@ impl Wire {
             delimiter,
             next_id: 1,
             login: None,
+            peer,
         }
     }
 
@@ -126,6 +190,11 @@ impl Wire {
         bytes.push(self.delimiter);
         self.tx.write_all(&bytes)?;
         self.tx.flush()
+    }
+
+    fn notify_initialized(&mut self) -> io::Result<()> {
+        self.send(&json!({"method":"initialized"}))
+            .map_err(|error| self.connection_error("initialized", error.kind()))
     }
 
     fn observe(&mut self, message: &Value) {
@@ -139,7 +208,7 @@ impl Wire {
 
     fn call(
         &mut self,
-        method: &str,
+        method: &'static str,
         params: Value,
         session: Option<&str>,
         timeout: Duration,
@@ -153,15 +222,13 @@ impl Wire {
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
-        self.send(&message)?;
+        self.send(&message)
+            .map_err(|error| self.connection_error(method, error.kind()))?;
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(io::Error::other(local_format!(
-                    "No response to {method}.",
-                    "Нет ответа на {method}."
-                )));
+                return Err(self.connection_error(method, io::ErrorKind::TimedOut));
             }
             match self.rx.recv_timeout(remaining) {
                 Ok(reply) => {
@@ -177,19 +244,24 @@ impl Wire {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(io::Error::other(local_format!(
-                        "No response to {method}.",
-                        "Нет ответа на {method}."
-                    )));
+                    return Err(self.connection_error(method, io::ErrorKind::TimedOut));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other(tr(
-                        "The connection closed.",
-                        "Сеанс связи завершился.",
-                    )));
+                    return Err(self.connection_error(method, io::ErrorKind::UnexpectedEof));
                 }
             }
         }
+    }
+
+    fn connection_error(&self, method: &'static str, kind: io::ErrorKind) -> io::Error {
+        io::Error::new(
+            kind,
+            ConnectionFailure {
+                peer: self.peer,
+                method,
+                timed_out: kind == io::ErrorKind::TimedOut,
+            },
+        )
     }
 
     fn login_result(&mut self, id: &str) -> Option<bool> {
@@ -224,6 +296,7 @@ impl Server {
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
             b'\n',
+            "Codex CLI",
         );
         let mut server = Self {
             wire: Some(wire),
@@ -233,11 +306,7 @@ impl Server {
             "initialize",
             json!({"clientInfo": {"name": "gptswap", "title": "GPTSwap", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
-        server
-            .wire
-            .as_mut()
-            .unwrap()
-            .send(&json!({"method":"initialized"}))?;
+        server.wire.as_mut().unwrap().notify_initialized()?;
         if ephemeral
             && server
                 .call("config/read", json!({"includeLayers":false}))?
@@ -253,7 +322,7 @@ impl Server {
         Ok(server)
     }
 
-    fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+    fn call(&mut self, method: &'static str, params: Value) -> io::Result<Value> {
         self.wire
             .as_mut()
             .unwrap()
@@ -327,7 +396,7 @@ impl Browser {
             }
         };
         let mut browser = Self {
-            wire: Wire::new(read, write, 0),
+            wire: Wire::new(read, write, 0, "Microsoft Edge"),
             process,
             cache,
             session: String::new(),
@@ -383,7 +452,7 @@ impl Browser {
         Ok(browser)
     }
 
-    fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+    fn call(&mut self, method: &'static str, params: Value) -> io::Result<Value> {
         self.wire
             .call(method, params, Some(&self.session), Duration::from_secs(6))
     }
@@ -441,7 +510,7 @@ fn browser_login(
     cancel: &Cancellation,
     report: Option<&dyn Fn(&str)>,
 ) -> io::Result<()> {
-    let mut browser = Browser::open(url)?;
+    let mut browser = retry_connection(cancel, || Browser::open(url))?;
     let mut attempted = Vec::with_capacity(5);
     let mut deadline = Instant::now() + Duration::from_secs(45);
     let mut progress = Instant::now();
@@ -606,8 +675,7 @@ pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Optio
 }
 
 pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<Usage> {
-    cancel.check()?;
-    let mut server = Server::start(true)?;
+    let mut server = retry_connection(cancel, || Server::start(true))?;
     authenticate(&mut server, account, cancel, None)?;
     cancel.check()?;
     server.limits()
@@ -625,8 +693,12 @@ pub fn switch(
     cancel.check()?;
     let quota_since = retry_quota_chats
         .then(|| crate::model::now().saturating_sub(task_resume::RECENT_QUOTA_SECONDS));
-    let mut server = Server::start(false)?;
-    let changed = server.email()?.as_deref() != Some(account.key().as_str());
+    let (mut server, email) = retry_connection(cancel, || {
+        let mut server = Server::start(false)?;
+        let email = server.email()?;
+        Ok((server, email))
+    })?;
+    let changed = email.as_deref() != Some(account.key().as_str());
     if changed {
         authenticate(&mut server, account, cancel, allow_phone.then_some(status))?;
     }
@@ -722,8 +794,8 @@ pub enum ChatContinuation {
 
 #[cfg(test)]
 mod tests {
-    use super::Cancellation;
-    use std::io::ErrorKind;
+    use super::*;
+    use std::io::{Cursor, ErrorKind};
 
     #[test]
     fn cancellation_and_desktop_restart_are_mutually_exclusive() {
@@ -739,5 +811,49 @@ mod tests {
         assert!(!restarting.can_cancel());
         assert!(!restarting.request());
         assert!(!restarting.is_cancelled());
+    }
+
+    #[test]
+    fn connection_drop_identifies_the_component_and_can_retry_startup() {
+        let cancel = Cancellation::default();
+        let mut attempts = 0;
+        let result = retry_connection(&cancel, || {
+            attempts += 1;
+            let input = if attempts == 1 {
+                b"".as_slice()
+            } else {
+                b"{\"id\":1,\"result\":true}\0".as_slice()
+            };
+            let result = Wire::new(Cursor::new(input), io::sink(), 0, "Microsoft Edge").call(
+                "Target.getTargets",
+                Value::Null,
+                None,
+                Duration::from_secs(2),
+            );
+            if attempts == 1 {
+                assert_eq!(
+                    connection_detail(result.as_ref().unwrap_err()).as_deref(),
+                    Some("Microsoft Edge disconnected during Target.getTargets.")
+                );
+            }
+            result
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[test]
+    fn login_restrictions_are_not_retried() {
+        let mut attempts = 0;
+        let error = retry_connection(&Cancellation::default(), || {
+            attempts += 1;
+            Err::<(), _>(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Verification required",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 }

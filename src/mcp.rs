@@ -467,6 +467,7 @@ pub struct Lease {
     pub requires_quota: bool,
     pub state: LeaseState,
     pub error: Option<&'static str>,
+    pub error_detail: Option<String>,
 }
 
 impl Lease {
@@ -475,6 +476,9 @@ impl Lease {
             "remaining_seconds":self.expires.saturating_duration_since(Instant::now()).as_secs(),"error":self.error});
         if include_id {
             data["lease_id"] = json!(self.id);
+        }
+        if let Some(detail) = &self.error_detail {
+            data["error_detail"] = json!(detail);
         }
         if self.state == LeaseState::Verification {
             data["action"] =

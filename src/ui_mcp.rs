@@ -206,6 +206,7 @@ impl App {
             min_weekly_percent: args.min_weekly_percent,
             requires_quota,
             error: None,
+            error_detail: None,
         });
         match state {
             LeaseState::Ready => self.status(tr(
@@ -349,14 +350,17 @@ impl App {
                     self.mcp_verify_account();
                 }
             }
-            Err(error) => fail(
-                lease,
-                match error.kind() {
-                    io::ErrorKind::Interrupted => "switch_cancelled",
-                    io::ErrorKind::PermissionDenied => "login_blocked",
-                    _ => "switch_failed",
-                },
-            ),
+            Err(error) => {
+                fail(
+                    lease,
+                    match error.kind() {
+                        io::ErrorKind::Interrupted => "switch_cancelled",
+                        io::ErrorKind::PermissionDenied => "login_blocked",
+                        _ => "switch_failed",
+                    },
+                );
+                lease.error_detail = session::connection_detail(error);
+            }
         }
     }
 
