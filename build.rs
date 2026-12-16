@@ -1,13 +1,8 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        // The pinned static Raven SDK leaves these system libraries to its host.
-        println!("cargo:rustc-link-lib=winhttp");
-        println!("cargo:rustc-link-lib=advapi32");
-        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            embed_icon();
-        }
+    if env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
+        embed_icon();
     }
 }
 
