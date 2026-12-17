@@ -30,6 +30,54 @@ pub const PHONE_REQUIRED: [&str; 2] = [
 ];
 pub const CHECKING_LIMITS: [&str; 2] = ["Checking limits…", "Обновляю лимиты…"];
 
+#[derive(Debug)]
+pub struct AccountDeactivated;
+
+impl std::fmt::Display for AccountDeactivated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr(
+            "OpenAI account deleted or deactivated.",
+            "OpenAI сообщил, что аккаунт удалён или деактивирован.",
+        ))
+    }
+}
+
+impl std::error::Error for AccountDeactivated {}
+
+pub fn is_account_deactivated(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<AccountDeactivated>())
+}
+
+fn deactivation_error(value: &Value) -> bool {
+    [
+        Some(value),
+        value.get("code"),
+        value.get("error_code"),
+        value.get("message"),
+        value.pointer("/data/code"),
+        value.pointer("/data/error/code"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .any(|detail| {
+        let detail = detail
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        detail
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|code| matches!(code, "account_deactivated" | "account_deleted"))
+            || detail.contains("account has been deleted or deactivated")
+            || detail.contains("account because it has been deleted or deactivated")
+            || detail.contains("нет аккаунта, потому что он был удалён или деактивирован")
+            || detail.contains("нет аккаунта, потому что он был удален или деактивирован")
+    })
+}
+
 #[derive(Default)]
 pub struct Cancellation(AtomicU8);
 
@@ -90,8 +138,15 @@ struct Wire {
     rx: mpsc::Receiver<io::Result<Value>>,
     delimiter: u8,
     next_id: u64,
-    login: Option<(String, bool)>,
+    login: Option<(String, LoginResult)>,
     peer: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginResult {
+    Success,
+    Rejected,
+    Deactivated,
 }
 
 #[derive(Debug)]
@@ -229,7 +284,14 @@ impl Wire {
         if message["method"] == "account/login/completed" {
             let event = &message["params"];
             if let Some(id) = event["loginId"].as_str() {
-                self.login = Some((id.into(), event["success"] == true));
+                let outcome = if event["success"] == true {
+                    LoginResult::Success
+                } else if deactivation_error(&event["error"]) {
+                    LoginResult::Deactivated
+                } else {
+                    LoginResult::Rejected
+                };
+                self.login = Some((id.into(), outcome));
             }
         }
     }
@@ -262,7 +324,14 @@ impl Wire {
                 Ok(Ok(reply)) => {
                     self.observe(&reply);
                     if reply["id"] == id {
-                        if reply.get("error").is_some() {
+                        if let Some(error) = reply.get("error") {
+                            if matches!(
+                                method,
+                                "account/login/start" | "account/read" | "account/rateLimits/read"
+                            ) && deactivation_error(error)
+                            {
+                                return Err(io::Error::other(AccountDeactivated));
+                            }
                             return Err(io::Error::other(local_format!(
                                 "Request {method} failed.",
                                 "Ошибка запроса {method}."
@@ -296,14 +365,14 @@ impl Wire {
         )
     }
 
-    fn login_result(&mut self, id: &str) -> Option<bool> {
+    fn login_result(&mut self, id: &str) -> Option<LoginResult> {
         while let Ok(Ok(message)) = self.rx.try_recv() {
             self.observe(&message);
         }
         self.login
             .as_ref()
             .filter(|(done, _)| done == id)
-            .map(|(_, success)| *success)
+            .map(|(_, result)| *result)
     }
 
     fn cancel_login(&mut self, id: &str) {
@@ -388,8 +457,9 @@ impl Server {
         })
     }
 
-    fn check(&mut self, key: &str, fresh_login_plan: Option<Plan>) -> AccountCheck {
-        let mut plan = fresh_login_plan;
+    fn check(&mut self, key: &str, login: Option<Identity>) -> AccountCheck {
+        let fresh_login = login.is_some();
+        let mut plan = login.and_then(|identity| identity.plan);
         let limits = self
             .call("account/rateLimits/read", Value::Null)
             .and_then(|reply| {
@@ -404,7 +474,10 @@ impl Server {
                     ))
                 })
             });
-        let billing = if plan != Some(Plan::Free) && billing::due(key) {
+        let billing = if !limits.as_ref().is_err_and(is_account_deactivated)
+            && plan != Some(Plan::Free)
+            && billing::due(key)
+        {
             self.call(
                 "getAuthStatus",
                 json!({"includeToken": true, "refreshToken": false}),
@@ -415,6 +488,7 @@ impl Server {
             None
         };
         AccountCheck {
+            fresh_login,
             subscription: plan.map(|plan| Observation {
                 plan,
                 at: model::now(),
@@ -431,6 +505,7 @@ struct Identity {
 }
 
 pub struct AccountCheck {
+    pub fresh_login: bool,
     pub subscription: Option<Observation>,
     pub limits: io::Result<Usage>,
     pub billing: Option<Billing>,
@@ -651,14 +726,14 @@ fn browser_login(
     let mut progress = Instant::now();
     while Instant::now() < deadline {
         cancel.check()?;
-        if let Some(success) = server.wire.as_mut().unwrap().login_result(id) {
-            return if success {
-                Ok(())
-            } else {
-                Err(io::Error::other(tr(
+        if let Some(result) = server.wire.as_mut().unwrap().login_result(id) {
+            return match result {
+                LoginResult::Success => Ok(()),
+                LoginResult::Deactivated => Err(io::Error::other(AccountDeactivated)),
+                LoginResult::Rejected => Err(io::Error::other(tr(
                     "OpenAI rejected the sign-in.",
                     "OpenAI отклонил вход.",
-                )))
+                ))),
             };
         }
         let closed = || {
@@ -678,8 +753,12 @@ fn browser_login(
             Ok(value) => value,
             Err(error) => {
                 thread::sleep(Duration::from_millis(500));
-                if server.wire.as_mut().unwrap().login_result(id) == Some(true) {
-                    return Ok(());
+                match server.wire.as_mut().unwrap().login_result(id) {
+                    Some(LoginResult::Success) => return Ok(()),
+                    Some(LoginResult::Deactivated) => {
+                        return Err(io::Error::other(AccountDeactivated));
+                    }
+                    _ => {}
                 }
                 return Err(if browser.phone_window_closed() {
                     closed()
@@ -690,6 +769,9 @@ fn browser_login(
         };
         let phone_open = browser.phone_window.is_some();
         let stage = state["stage"].as_str().unwrap_or_default();
+        if stage == "deactivated" {
+            return Err(io::Error::other(AccountDeactivated));
+        }
         if stage == "phone" && !phone_open {
             let Some(report) = report else {
                 return Err(io::Error::new(
@@ -774,7 +856,7 @@ fn authenticate(
     account: &Account,
     cancel: &Cancellation,
     report: Option<&dyn Fn(&str)>,
-) -> io::Result<Option<Plan>> {
+) -> io::Result<Identity> {
     cancel.check()?;
     let response = server.call(
         "account/login/start",
@@ -804,7 +886,7 @@ fn authenticate(
             "OpenAI вернул другой аккаунт.",
         )));
     }
-    Ok(identity.plan)
+    Ok(identity)
 }
 
 pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Option<AccountCheck>)> {
@@ -823,9 +905,9 @@ pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Optio
 
 pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<AccountCheck> {
     let mut server = retry_connection(cancel, || Server::start(true))?;
-    let plan = authenticate(&mut server, account, cancel, None)?;
+    let login = authenticate(&mut server, account, cancel, None)?;
     cancel.check()?;
-    Ok(server.check(&account.key(), plan))
+    Ok(server.check(&account.key(), Some(login)))
 }
 
 pub fn verify_phone(
@@ -857,14 +939,22 @@ pub fn switch(
         Ok((server, email))
     })?;
     let changed = email.as_deref() != Some(account.key().as_str());
-    let plan = if changed {
-        authenticate(&mut server, account, cancel, allow_phone.then_some(status))?
+    let login = if changed {
+        Some(authenticate(
+            &mut server,
+            account,
+            cancel,
+            allow_phone.then_some(status),
+        )?)
     } else {
         None
     };
     cancel.check()?;
     status(tr(CHECKING_LIMITS[0], CHECKING_LIMITS[1]));
-    let check = server.check(&account.key(), plan);
+    let check = server.check(&account.key(), login);
+    if check.limits.as_ref().is_err_and(is_account_deactivated) {
+        return Err(io::Error::other(AccountDeactivated));
+    }
     let checked = check.limits.is_ok();
     save(check);
     drop(server);
@@ -954,6 +1044,27 @@ pub enum ChatContinuation {
 mod tests {
     use super::*;
     use std::io::{Cursor, ErrorKind};
+
+    #[test]
+    fn codex_deactivation_is_distinct_from_a_generic_rejection() {
+        assert!(deactivation_error(
+            &json!({"data":{"error":{"code":"account_deactivated"}}})
+        ));
+        assert!(!deactivation_error(
+            &json!({"code":"access_denied","message":"Incorrect password"})
+        ));
+        let mut wire = Wire::new(
+            Cursor::new(Vec::<u8>::new()),
+            io::sink(),
+            b'\n',
+            "Mock Codex",
+        );
+        wire.observe(&json!({"method":"account/login/completed","params":{
+            "loginId":"blocked","success":false,"error":"Sign-in failed: account_deactivated"
+        }}));
+        assert!(wire.login_result("blocked") == Some(LoginResult::Deactivated));
+        assert!(wire.login_result("unrelated").is_none());
+    }
 
     #[test]
     fn an_abandoned_login_sends_cancel_for_its_callback() -> io::Result<()> {

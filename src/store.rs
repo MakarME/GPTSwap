@@ -460,6 +460,9 @@ pub fn merge(target: &mut Vec<Account>, accounts: Vec<Account>) {
                 account.thread = std::mem::take(&mut old.thread);
             }
             account.purchase = account.purchase.or_else(|| old.purchase.take());
+            if old.access.map(|status| status.at) >= account.access.map(|status| status.at) {
+                account.access = old.access;
+            }
             if old.usage.as_ref().map(|u| u.checked_at)
                 >= account.usage.as_ref().map(|u| u.checked_at)
             {
@@ -533,6 +536,17 @@ mod tests {
         assert_eq!(accounts[0].label, "Example");
         assert_eq!(accounts[0].email, "one@example.test");
         assert_eq!(accounts[0].password, "pass");
+    }
+
+    #[test]
+    fn importing_existing_credentials_keeps_account_deactivation() {
+        let csv = "one@example.test;password;";
+        let mut accounts = parse_csv(csv).unwrap();
+        accounts[0].observe_access(true, 120);
+        let stored = serde_json::to_vec(&accounts).unwrap();
+        let mut restored: Vec<Account> = serde_json::from_slice(&stored).unwrap();
+        merge(&mut restored, parse_csv(csv).unwrap());
+        assert_eq!(restored[0].deactivated_at(), Some(120));
     }
 
     #[test]

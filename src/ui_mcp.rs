@@ -70,11 +70,16 @@ impl App {
             .iter()
             .filter(|account| account["available"] == true)
             .count();
+        let deactivated = self
+            .accounts
+            .iter()
+            .filter(|account| account.deactivated_at().is_some())
+            .count();
         let active_id = accounts
             .iter()
             .find(|account| account["active"] == true)
             .and_then(|account| account["account_id"].as_str());
-        json!({"ok":true,"accounts":accounts,"account_count":accounts.len(),
+        json!({"ok":true,"accounts":accounts,"account_count":accounts.len(),"deactivated_count":deactivated,
             "active_account_id":active_id,"available_count":available,
             "desktop_slots":1,"reserved":self.mcp_reserved(),"selection_policy":if self.prefs.balance_limits {"balanced"}else{"five_hour"}})
     }
@@ -147,6 +152,15 @@ impl App {
             );
         }
         let now = model::now();
+        if let Some(account_id) = args.account_id.as_deref()
+            && let Ok(Some(account)) = mcp::account_by_id(&self.accounts, account_id)
+            && account.deactivated_at().is_some()
+        {
+            return mcp::failure(
+                "account_deactivated",
+                "OpenAI reported that the selected account was deleted or deactivated.",
+            );
+        }
         let selected = if requires_quota {
             mcp::select(
                 &self.accounts,
@@ -173,7 +187,7 @@ impl App {
                 let next = self
                     .accounts
                     .iter()
-                    .filter_map(|a| a.usage.as_ref())
+                    .filter_map(Account::current_usage)
                     .flat_map(Usage::reset_times)
                     .filter(|&at| at > now)
                     .min();
@@ -194,7 +208,7 @@ impl App {
             return mcp::failure("lease_unavailable", "Windows could not create the lease.");
         };
         let state =
-            if active && requires_quota && mcp::fresh_active_usage(account.usage.as_ref(), now) {
+            if active && requires_quota && mcp::fresh_active_usage(account.current_usage(), now) {
                 LeaseState::Ready
             } else if active {
                 LeaseState::Checking
@@ -253,11 +267,20 @@ impl App {
             .accounts
             .iter()
             .filter(|a| {
-                id.is_none_or(|id| crypto::account_id(&a.key()).is_ok_and(|value| value == id))
+                id.map_or_else(
+                    || a.deactivated_at().is_none(),
+                    |id| crypto::account_id(&a.key()).is_ok_and(|value| value == id),
+                )
             })
             .map(Account::key)
             .collect::<Vec<_>>();
         if keys.is_empty() {
+            if id.is_none() && !self.accounts.is_empty() {
+                return mcp::failure(
+                    "no_accessible_accounts",
+                    "Every saved account was reported deleted or deactivated. Refresh a specific account to recheck it.",
+                );
+            }
             return mcp::failure(
                 "account_not_found",
                 "No matching saved account for this refresh.",
@@ -361,6 +384,7 @@ impl App {
                 fail(
                     lease,
                     match error.kind() {
+                        _ if session::is_account_deactivated(error) => "account_deactivated",
                         io::ErrorKind::Interrupted => "switch_cancelled",
                         io::ErrorKind::PermissionDenied => "login_blocked",
                         _ => "switch_failed",
@@ -379,6 +403,14 @@ impl App {
         else {
             return;
         };
+        if self
+            .accounts
+            .iter()
+            .any(|a| a.key() == lease.key && a.deactivated_at().is_some())
+        {
+            fail(lease, "account_deactivated");
+            return;
+        }
         if self.active.as_deref() != Some(&lease.key) {
             fail(lease, "desktop_account_changed");
             return;
@@ -395,7 +427,7 @@ impl App {
             .accounts
             .iter()
             .find(|a| a.key() == lease.key)
-            .and_then(|a| a.usage.as_ref());
+            .and_then(Account::current_usage);
         if mcp::fresh_active_usage(usage, now) {
             if usage
                 .and_then(|u| u.available(now))

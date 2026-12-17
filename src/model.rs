@@ -13,7 +13,15 @@ pub struct Account {
     pub usage: Option<Usage>,
     pub subscription: crate::subscription::Subscription,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccountAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purchase: Option<crate::purchase::Purchase>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct AccountAccess {
+    pub at: u64,
+    pub deactivated: bool,
 }
 
 impl Account {
@@ -26,6 +34,30 @@ impl Account {
         } else {
             &self.label
         }
+    }
+
+    pub fn deactivated_at(&self) -> Option<u64> {
+        self.access
+            .filter(|status| status.deactivated)
+            .map(|status| status.at)
+    }
+
+    pub fn current_usage(&self) -> Option<&Usage> {
+        self.usage.as_ref().filter(|usage| {
+            self.access
+                .is_none_or(|status| !status.deactivated && usage.checked_at >= status.at)
+        })
+    }
+
+    pub fn observe_access(&mut self, deactivated: bool, at: u64) -> bool {
+        if deactivated == self.deactivated_at().is_some() {
+            return false;
+        }
+        self.access = Some(AccountAccess { at, deactivated });
+        if !deactivated {
+            self.usage = None;
+        }
+        true
     }
 }
 
@@ -159,7 +191,7 @@ pub fn best_for_swap<'a>(
         .iter()
         .filter(|a| active != Some(a.key().as_str()))
         .filter_map(|a| {
-            let usage = a.usage.as_ref()?;
+            let usage = a.current_usage()?;
             let (five_hour, weekly) = usage.available(now)?;
             Some((a, five_hour, weekly, usage.checked_at))
         })
@@ -260,6 +292,35 @@ pub fn describe(window: Option<Window>, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deactivation_preserves_the_previous_snapshot_but_prevents_its_reuse() {
+        let usage = Usage {
+            checked_at: 100,
+            five_hour: Some(Window {
+                remaining: 100,
+                resets_at: None,
+            }),
+            weekly: Some(Window {
+                remaining: 100,
+                resets_at: None,
+            }),
+            ..Usage::default()
+        };
+        let mut account = Account {
+            usage: Some(usage),
+            ..Account::default()
+        };
+        assert!(account.current_usage().is_some());
+        assert!(account.observe_access(true, 110));
+        assert!(!account.observe_access(true, 120));
+        assert_eq!(account.deactivated_at(), Some(110));
+        assert!(account.usage.is_some());
+        assert!(best_for_swap(std::slice::from_ref(&account), None, 120, false).is_none());
+        assert!(account.observe_access(false, 130));
+        assert!(account.deactivated_at().is_none());
+        assert!(account.current_usage().is_none());
+    }
     use serde_json::json;
 
     fn limits(five_hour: u8, weekly: u8) -> Usage {

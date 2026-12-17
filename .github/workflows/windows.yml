@@ -56,6 +56,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          asset=GPTSwap-windows-x64.zip
+          size=$(stat -c %s "release/$asset")
+          digest=$(sha256sum "release/$asset" | cut -d ' ' -f 1)
+          jq -n --arg tag "$GITHUB_REF_NAME" --arg name "$asset" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$asset" \
+            --argjson size "$size" --arg digest "sha256:$digest" \
+            '{tag_name:$tag,draft:false,prerelease:false,assets:[{name:$name,state:"uploaded",browser_download_url:$url,size:$size,digest:$digest}]}' \
+            > release/GPTSwap-update.json
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --notes "Windows x64. Download GPTSwap-windows-x64.zip and open GPTSwap.exe. The matching source is in GPTSwap-source.zip." \
-            release/GPTSwap-windows-x64.zip release/GPTSwap-source.zip
+            "release/$asset" release/GPTSwap-source.zip release/GPTSwap-update.json

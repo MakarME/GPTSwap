@@ -351,7 +351,7 @@ impl App {
             .join(" · ");
         let reset = accounts
             .iter()
-            .filter_map(|a| a.usage.as_ref())
+            .filter_map(|a| a.current_usage())
             .flat_map(Usage::reset_times)
             .filter(|&at| at > now)
             .min();
@@ -458,13 +458,14 @@ impl Dashboard {
             }
         }
         let mut available = 0;
+        let mut deactivated = 0;
         let mut totals = [(0_u64, 0_usize); 2];
         let mut rows = Vec::with_capacity(accounts.len());
         for account in accounts {
+            deactivated += usize::from(account.deactivated_at().is_some());
             let (remaining, expired) =
                 account
-                    .usage
-                    .as_ref()
+                    .current_usage()
                     .map_or(([None; 2], [false; 2]), |usage| {
                         available += usize::from(usage.available(now).is_some());
                         (
@@ -519,7 +520,14 @@ impl Dashboard {
                 } else {
                     format!("{available} / {}", accounts.len())
                 },
-                detail: tr("Both windows have quota", "Есть остаток по обоим лимитам").to_owned(),
+                detail: if deactivated > 0 {
+                    local_format!(
+                        "Deleted or deactivated · {deactivated}",
+                        "Удалены или деактивированы · {deactivated}"
+                    )
+                } else {
+                    tr("Both windows have quota", "Есть остаток по обоим лимитам").to_owned()
+                },
                 fraction: (!accounts.is_empty()).then(|| available as f32 / accounts.len() as f32),
             },
         ];

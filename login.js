@@ -10,6 +10,16 @@ async function (operation, value) {
     const page = document.querySelector("main") || document.body;
     const copy = text(page).toLowerCase();
     const path = location.pathname;
+    if (isAuth || isChat && /^\/(?:api\/auth|auth|log-?in)(?:\/|$)/i.test(path)) {
+        const params = new URLSearchParams(location.search);
+        const details = [...["error", "error_code", "errorCode", "code", "error_description"].map((key) => params.get(key) || ""), copy];
+        if (details.some((detail) => /\baccount_(?:deactivated|deleted)\b/i.test(detail) ||
+            /(?:do not|don't) have an account because it has been deleted or deactivated|(?:this|your) account (?:has been|was) deleted or deactivated/i.test(detail) ||
+            /нет аккаунта,? потому что он был удал[её]н или деактивирован|цей (?:обліковий запис|акаунт) (?:було |був )?видалено або деактивовано/iu.test(detail))) {
+            return { stage: "deactivated" };
+        }
+    }
+    if (!page) return { stage: "waiting" };
     const inputs = [...page.querySelectorAll("input")].filter((field) =>
         visible(field) && !field.disabled && !field.readOnly);
     const one = (selector) => {

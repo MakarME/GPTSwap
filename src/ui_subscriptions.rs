@@ -12,7 +12,7 @@ use std::{cell::RefCell, collections::BTreeMap, ffi::c_void};
 #[derive(Default)]
 pub(super) struct Panel {
     cards: [Card; 3],
-    mix: Vec<(Plan, usize)>,
+    mix: Vec<(&'static str, usize, Color)>,
     run: Option<Run>,
     rows: Vec<Row>,
     individual: bool,
@@ -31,6 +31,7 @@ struct Row {
     duration: String,
     date: String,
     billing: Option<Billing>,
+    deactivated: bool,
     status: &'static str,
     tint: Color,
 }
@@ -119,6 +120,7 @@ impl Panel {
     fn build(accounts: &[&Account], now: u64, individual: bool) -> Self {
         let mut mix = BTreeMap::new();
         let mut active = 0;
+        let mut deactivated = 0;
         let mut past_date = 0;
         let mut losses = 0;
         let mut run = None;
@@ -127,11 +129,16 @@ impl Panel {
             let sub = &account.subscription;
             let current = sub.current();
             let plan = current.map(|p| p.plan);
-            if let Some(plan) = plan {
-                *mix.entry(plan).or_insert(0) += 1;
+            let blocked = account.deactivated_at().is_some();
+            if blocked {
+                deactivated += 1;
+            } else {
+                if let Some(plan) = plan {
+                    *mix.entry(plan).or_insert(0) += 1;
+                }
+                active += usize::from(plan.is_some_and(Plan::paid));
+                past_date += usize::from(sub.is_past_date());
             }
-            active += usize::from(plan.is_some_and(Plan::paid));
-            past_date += usize::from(sub.is_past_date());
             losses += sub
                 .periods
                 .windows(2)
@@ -150,7 +157,12 @@ impl Panel {
             let expected_at = billing
                 .map(|billing| billing.until)
                 .or_else(|| date.and_then(Date::end_at));
-            let (status, tint) = if ended.is_some() {
+            let (status, tint) = if blocked {
+                (
+                    tr("Deleted or deactivated", "Удалён или деактивирован"),
+                    CORAL,
+                )
+            } else if ended.is_some() {
                 (tr("Ended", "Завершилась"), CORAL)
             } else if sub.is_past_date() {
                 (tr("Past listed date", "Дольше даты на сайте"), AMBER)
@@ -182,6 +194,7 @@ impl Panel {
                     |billing| local_time(billing.until),
                 ),
                 billing,
+                deactivated: blocked,
                 duration: observed
                     .map_or_else(|| "—".into(), |(from, to)| observed_duration(to - from)),
                 status,
@@ -194,10 +207,17 @@ impl Panel {
         let cards = if let Some(row) = rows.first().filter(|_| individual) {
             [
                 Card {
-                    title: tr("Current plan", "Текущий тариф"),
+                    title: if row.deactivated {
+                        tr("Last known plan", "Последний известный тариф")
+                    } else {
+                        tr("Current plan", "Текущий тариф")
+                    },
                     value: row.plan.map_or("—", Plan::name).into(),
                     detail: row.status.into(),
-                    fraction: row.plan.map(|plan| f32::from(plan.paid())),
+                    fraction: row
+                        .plan
+                        .filter(|_| !row.deactivated)
+                        .map(|plan| f32::from(plan.paid())),
                 },
                 Card {
                     title: tr("Observed duration", "Наблюдаемый срок"),
@@ -260,9 +280,29 @@ impl Panel {
                 },
             ]
         };
+        let unchecked = count - deactivated - mix.values().sum::<usize>();
+        let palette = [FIVE, WEEK, AMBER, (0.72, 0.64, 0.96)];
+        let mix = mix
+            .into_iter()
+            .enumerate()
+            .map(|(i, (plan, n))| {
+                let color = if plan == Plan::Free {
+                    MUTED
+                } else {
+                    palette[i % palette.len()]
+                };
+                (plan.name(), n, color)
+            })
+            .chain((deactivated > 0).then_some((
+                tr("Deactivated", "Деактивированы"),
+                deactivated,
+                CORAL,
+            )))
+            .chain((unchecked > 0).then_some((tr("Unchecked", "Не проверены"), unchecked, MUTED)))
+            .collect();
         Self {
             cards,
-            mix: mix.into_iter().collect(),
+            mix,
             run,
             rows,
             individual,
@@ -279,6 +319,13 @@ fn observed_duration(seconds: u64) -> String {
 }
 
 fn detail_hint(account: &Account, now: u64) -> String {
+    if let Some(at) = account.deactivated_at() {
+        return local_format!(
+            "OpenAI reported the account was deleted or deactivated on {}.",
+            "Статус «Удалён или деактивирован» обнаружен {}.",
+            local_time(at)
+        );
+    }
     let sub = &account.subscription;
     let Some(current) = sub.current() else {
         return tr(
@@ -413,42 +460,29 @@ fn draw_run(draw: &Draw, w: f32, run: &Run) {
 }
 
 fn draw_mix(draw: &Draw, w: f32, panel: &Panel) {
-    let checked: usize = panel.mix.iter().map(|(_, n)| *n).sum();
     let count = panel.rows.len();
     let available = (w - 2.0).max(1.0);
     draw.rect([0.0, 7.0], [available, 12.0], 5.0, TRACK, 1.0);
     let mut left = 0.0;
     let gap = 3.0;
-    let palette = [FIVE, WEEK, AMBER, (0.72, 0.64, 0.96)];
-    for (i, (plan, n)) in panel.mix.iter().enumerate() {
-        let color = if *plan == Plan::Free {
-            MUTED
-        } else {
-            palette[i % palette.len()]
-        };
-        let width = *n as f32 / count as f32 * available;
+    for (i, &(label, n, color)) in panel.mix.iter().enumerate() {
+        let width = n as f32 / count as f32 * available;
         draw.rect([left, 7.0], [(width - gap).max(1.0), 12.0], 3.0, color, 0.9);
         left += width;
         draw.text(
             (i % 4) as f32 * w / 4.0,
             28.0 + (i / 4) as f32 * 16.0,
             11.0,
-            &format!("● {} · {n}", plan.name()),
+            &format!("● {label} · {n}"),
             color,
         );
     }
-    if checked < count || count == 0 {
-        let i = panel.mix.len();
-        let label = if count == 0 {
-            tr("No saved accounts", "Нет сохранённых аккаунтов").into()
-        } else {
-            local_format!("○ Unchecked · {}", "○ Не проверено · {}", count - checked)
-        };
+    if count == 0 {
         draw.text(
-            (i % 4) as f32 * w / 4.0,
-            28.0 + (i / 4) as f32 * 16.0,
+            0.0,
+            28.0,
             11.0,
-            &label,
+            tr("No saved accounts", "Нет сохранённых аккаунтов"),
             MUTED,
         );
     }
@@ -500,5 +534,43 @@ unsafe extern "C" fn rows(_: Rid, painter: *mut RPainter, w: f32, _: f32, data: 
                 draw.text(x, y + 5.0, 12.0, label, tint)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subscription::Observation;
+
+    #[test]
+    fn a_deactivated_paid_account_keeps_its_plan_history_and_leaves_the_active_mix() {
+        let mut paid = Account::default();
+        paid.subscription.observe(Observation {
+            plan: Plan::Plus,
+            at: 100,
+        });
+        let mut blocked = paid.clone();
+        blocked.observe_access(true, 120);
+        let panel = Panel::build(&[&paid, &blocked], 130, false);
+
+        assert_eq!(panel.cards[0].value, "1");
+        assert!(
+            panel
+                .mix
+                .iter()
+                .any(|&(label, n, _)| label == "Plus" && n == 1)
+        );
+        assert!(
+            panel
+                .mix
+                .iter()
+                .any(|&(_, n, color)| n == 1 && color == CORAL)
+        );
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|row| row.deactivated && row.plan == Some(Plan::Plus))
+        );
     }
 }

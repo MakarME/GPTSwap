@@ -18,6 +18,7 @@ use windows_sys::Win32::System::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "MakarME/GPTSwap";
 const ASSET: &str = "GPTSwap-windows-x64.zip";
+const MANIFEST: &str = "GPTSwap-update.json";
 const MAX_PACKAGE: usize = 32 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -53,6 +54,18 @@ fn version(value: &str) -> Option<[u32; 3]> {
     let (major, rest) = value.split_once('.')?;
     let (minor, patch) = rest.split_once('.')?;
     Some([parse(major)?, parse(minor)?, parse(patch)?])
+}
+
+fn tag_from_redirect(bytes: &[u8]) -> Option<&str> {
+    let url = std::str::from_utf8(bytes).ok()?;
+    let tag = url
+        .strip_prefix("https://github.com/")?
+        .strip_prefix(REPO)?
+        .strip_prefix("/releases/download/")?
+        .strip_suffix(ASSET)?
+        .strip_suffix('/')?;
+    version(tag.strip_prefix('v')?)?;
+    Some(tag)
 }
 
 fn release_from_json(bytes: &[u8], installed: &str) -> io::Result<Option<Release>> {
@@ -161,45 +174,86 @@ pub(crate) fn fetch(
     seconds: &str,
     error: &'static str,
 ) -> io::Result<Vec<u8>> {
-    read_command(
-        system_command("curl.exe")?.args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "4",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            seconds,
-            "--user-agent",
-            "GPTSwap",
-            "--",
-            url,
-        ]),
-        limit,
-        error,
-    )
+    let mut command = curl(seconds)?;
+    read_command(command.args(["--location", "--", url]), limit, error)
+}
+
+fn curl(seconds: &str) -> io::Result<Command> {
+    let mut command = system_command("curl.exe")?;
+    command.args([
+        "-q",
+        "--fail",
+        "--silent",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "4",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        seconds,
+        "--user-agent",
+        "GPTSwap",
+    ]);
+    Ok(command)
 }
 
 pub fn check() -> io::Result<Option<Release>> {
-    release_from_json(
-        &fetch(
-            &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-            512 * 1024,
-            "20",
-            tr(
-                "Could not check GitHub for updates. Try again.",
-                "Не удалось проверить обновления на GitHub. Попробуйте ещё раз.",
-            ),
-        )?,
-        VERSION,
-    )
+    let unavailable = tr(
+        "Could not check GitHub for updates. Try again.",
+        "Не удалось проверить обновления на GitHub. Попробуйте ещё раз.",
+    );
+    let redirect = read_command(
+        curl("12")?.args([
+            "--head",
+            "--output",
+            "NUL",
+            "--write-out",
+            "%{redirect_url}",
+            "--",
+            &format!("https://github.com/{REPO}/releases/latest/download/{ASSET}"),
+        ]),
+        1024,
+        unavailable,
+    );
+    if let Ok(redirect) = &redirect
+        && let Some(tag) = tag_from_redirect(redirect)
+    {
+        if version(&tag[1..])
+            .zip(version(VERSION))
+            .is_some_and(|(latest, installed)| latest <= installed)
+        {
+            return Ok(None);
+        }
+        let manifest = fetch(
+            &format!("https://github.com/{REPO}/releases/download/{tag}/{MANIFEST}"),
+            8 * 1024,
+            "12",
+            unavailable,
+        );
+        if let Ok(bytes) = manifest {
+            return release_from_json(&bytes, VERSION).and_then(|release| {
+                release
+                    .filter(|release| release.tag == tag)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        io::Error::other(tr(
+                            "GitHub returned inconsistent update metadata.",
+                            "Данные об обновлении на GitHub не совпадают.",
+                        ))
+                    })
+            });
+        }
+    }
+    let bytes = fetch(
+        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        512 * 1024,
+        "20",
+        unavailable,
+    )?;
+    release_from_json(&bytes, VERSION)
 }
 
 fn verify_package(release: &Release, bytes: &[u8]) -> io::Result<()> {
@@ -313,6 +367,21 @@ pub fn prepare(release: &Release) -> io::Result<Staged> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn latest_download_identifies_only_a_stable_tag_for_our_windows_asset() {
+        let url = format!("https://github.com/{REPO}/releases/download/v1.4.2/{ASSET}");
+        assert_eq!(tag_from_redirect(url.as_bytes()), Some("v1.4.2"));
+        for invalid in [
+            url.replace("github.com", "example.test"),
+            url.replace(REPO, "other/GPTSwap"),
+            url.replace("v1.4.2", "v1.4.2-beta"),
+            format!("{url}?x=1"),
+            url.replace(ASSET, "unrelated.zip"),
+        ] {
+            assert_eq!(tag_from_redirect(invalid.as_bytes()), None);
+        }
+    }
 
     #[test]
     fn only_accepts_newer_stable_releases_with_verified_windows_assets() {

@@ -48,6 +48,7 @@ type Expired = [Option<u64>; 2];
 struct CellRow {
     values: [CString; 6],
     active: bool,
+    deactivated: bool,
 }
 type TableRows = RefCell<Vec<CellRow>>;
 
@@ -182,7 +183,7 @@ enum Event {
     Switched(String, bool, io::Result<session::SwitchOutcome>),
     PingResult(String, io::Result<AccountCheck>),
     PingFinished(String),
-    PhoneVerificationFinished(io::Result<()>),
+    PhoneVerificationFinished(String, io::Result<()>),
     PurchaseRate(Pair, Option<Quote>),
     Mcp(Value, mpsc::SyncSender<Value>, Instant),
     UpdateChecked(io::Result<Option<update::Release>>),
@@ -722,11 +723,16 @@ unsafe extern "C" fn cell_color(
     data: *mut c_void,
 ) -> i32 {
     let rows = unsafe { &*data.cast::<TableRows>() }.borrow();
-    if column != 0 || !rows.get(row as usize).is_some_and(|row| row.active) {
+    let Some(row) = rows.get(row as usize) else {
         return 0;
-    }
+    };
+    let color = match (row.deactivated, row.active, column) {
+        (true, _, 0 | 5) => (0.97, 0.52, 0.48, 1.0),
+        (false, true, 0) => (0.42, 0.84, 0.57, 1.0),
+        _ => return 0,
+    };
     unsafe {
-        (*r, *g, *b, *a) = (0.42, 0.84, 0.57, 1.0);
+        (*r, *g, *b, *a) = color;
     }
     1
 }
@@ -746,7 +752,7 @@ fn run_ping(
         accounts,
         cancel,
         |account, key| {
-            if active.as_deref() == Some(key) {
+            if active.as_deref() == Some(key) && account.deactivated_at().is_none() {
                 active_check.take().ok_or_else(|| {
                     io::Error::other(tr(
                         "Codex did not return the active account's limits.",
@@ -928,8 +934,7 @@ impl App {
             .iter()
             .filter(|account| {
                 account
-                    .usage
-                    .as_ref()
+                    .current_usage()
                     .and_then(|usage| usage.available(now))
                     .is_some()
             })
@@ -937,7 +942,7 @@ impl App {
         let reset = self
             .accounts
             .iter()
-            .filter_map(|account| account.usage.as_ref())
+            .filter_map(Account::current_usage)
             .flat_map(Usage::reset_times)
             .filter(|&at| at > now)
             .min();
@@ -1122,11 +1127,14 @@ impl App {
         let mut accounts: Vec<_> = self.accounts.iter().collect();
         match self.sort {
             SortColumn::FiveHour | SortColumn::Weekly => accounts.sort_by_key(|a| {
-                model::rank(
-                    a.usage.as_ref(),
-                    now,
-                    self.sort == SortColumn::Weekly,
-                    self.descending,
+                (
+                    a.deactivated_at().is_some(),
+                    model::rank(
+                        a.current_usage(),
+                        now,
+                        self.sort == SortColumn::Weekly,
+                        self.descending,
+                    ),
                 )
             }),
             SortColumn::Account if self.descending => {
@@ -1144,12 +1152,18 @@ impl App {
             }),
             SortColumn::Resets => accounts.sort_by_key(|a| {
                 optional_sort_key(
-                    a.usage.as_ref().and_then(|u| u.saved_resets).map(u64::from),
+                    a.current_usage()
+                        .and_then(|u| u.saved_resets)
+                        .map(u64::from),
                     self.descending,
                 )
             }),
             SortColumn::Checked => accounts.sort_by_key(|a| {
-                optional_sort_key(a.usage.as_ref().map(|u| u.checked_at), self.descending)
+                optional_sort_key(
+                    a.deactivated_at()
+                        .or_else(|| a.current_usage().map(|u| u.checked_at)),
+                    self.descending,
+                )
             }),
         }
         let order: Vec<_> = accounts.iter().map(|a| a.key()).collect();
@@ -1160,7 +1174,8 @@ impl App {
         cache.truncate(order.len());
         for (row, account) in accounts.into_iter().enumerate() {
             let key = account.key();
-            let usage = account.usage.as_ref();
+            let usage = account.current_usage();
+            let deactivated = account.deactivated_at().is_some();
             let name = if account.name() == account.email {
                 account.email.clone()
             } else {
@@ -1168,7 +1183,9 @@ impl App {
             };
             let active = self.active.as_ref() == Some(&key);
             let note = self.retries.get(&key).map_or("", |r| r.note);
-            let checked = if !note.is_empty() {
+            let checked = if deactivated {
+                tr("Deactivated", "Деактивирован").to_owned()
+            } else if !note.is_empty() {
                 note.to_owned()
             } else {
                 usage.map_or("—".to_owned(), |u| {
@@ -1196,6 +1213,7 @@ impl App {
             ];
             if !cache.get(row).is_some_and(|old| {
                 old.active == active
+                    && old.deactivated == deactivated
                     && old
                         .values
                         .iter()
@@ -1204,6 +1222,7 @@ impl App {
             }) {
                 let row_data = CellRow {
                     active,
+                    deactivated,
                     values: cells.map(|s| c(&s)),
                 };
                 if let Some(old) = cache.get_mut(row) {
@@ -1242,9 +1261,17 @@ impl App {
         }
         let busy = self.interactive() || self.update.installing();
         let reserved = self.mcp_reserved();
-        self.enabled("switch", !busy && !reserved && !self.order.is_empty());
+        let can_switch = self.selection.as_ref().is_some_and(|key| {
+            self.accounts
+                .iter()
+                .any(|a| a.key() == *key && a.deactivated_at().is_none())
+        });
+        self.enabled("switch", !busy && !reserved && can_switch);
         self.enabled("ping", !busy && self.selection.is_some());
-        self.enabled("pingAll", !busy && !self.accounts.is_empty());
+        self.enabled(
+            "pingAll",
+            !busy && self.accounts.iter().any(|a| a.deactivated_at().is_none()),
+        );
         self.enabled("verifyPhone", !busy && self.selection.is_some());
         self.enabled("edit", !busy && !reserved && !self.order.is_empty());
         let cancellable = self.queued.is_some()
@@ -1363,12 +1390,15 @@ impl App {
             return queued_at.into_iter().chain(lease).min();
         }
         let mut deadline = queued_at.map_or(self.next_active, |at| at.min(self.next_active));
-        for account in &self.accounts {
+        for account in self
+            .accounts
+            .iter()
+            .filter(|a| a.deactivated_at().is_none())
+        {
             let key = account.key();
             let next = if self.active.as_ref() == Some(&key) {
                 account
-                    .usage
-                    .as_ref()
+                    .current_usage()
                     .into_iter()
                     .flat_map(Usage::reset_times)
                     .filter(|&at| at > self.clock)
@@ -1376,8 +1406,7 @@ impl App {
                     .and_then(|at| now.checked_add(Duration::from_secs(at.saturating_sub(wall))))
             } else {
                 account
-                    .usage
-                    .as_ref()
+                    .current_usage()
                     .and_then(|usage| self.inactive_deadline(&key, usage, wall, now))
                     .into_iter()
                     .chain(self.plan_deadline(account, &key, wall, now))
@@ -1393,14 +1422,19 @@ impl App {
     fn table_deadline(&self, wall: u64, now: Instant) -> Option<Instant> {
         self.accounts
             .iter()
-            .filter_map(|a| a.usage.as_ref())
+            .filter_map(Account::current_usage)
             .map(|usage| usage.display_update_after(wall))
             .min()
             .map(|seconds| now + Duration::from_secs(seconds))
     }
 
     fn refresh_active(&mut self) {
-        let registered: Vec<_> = self.accounts.iter().map(Account::key).collect();
+        let registered: Vec<_> = self
+            .accounts
+            .iter()
+            .filter(|a| a.deactivated_at().is_none())
+            .map(Account::key)
+            .collect();
         self.start(Job::Background, move |_, tx| {
             post(&tx, Event::Active(session::active_limits(&registered)))
         });
@@ -1445,7 +1479,7 @@ impl App {
             let next_reset = self
                 .accounts
                 .iter()
-                .filter_map(|a| a.usage.as_ref())
+                .filter_map(Account::current_usage)
                 .flat_map(Usage::reset_times)
                 .filter(|&at| at > now)
                 .min();
@@ -1516,8 +1550,7 @@ impl App {
             .accounts
             .iter()
             .find(|a| a.key() == active)?
-            .usage
-            .as_ref()?;
+            .current_usage()?;
         model::low_limit(usage, now, self.prefs.auto_switch_percent.clamp(1, 100))
     }
 
@@ -1528,7 +1561,7 @@ impl App {
             && Some(account.key().as_str()) != self.active.as_deref()
             && self
                 .active_low_limit(now)
-                .is_some_and(|low| model::better_quota(account.usage.as_ref(), now, low).is_some())
+                .is_some_and(|low| model::better_quota(account.current_usage(), now, low).is_some())
     }
 
     fn queue_threshold_switch(&mut self, now: u64) -> bool {
@@ -1546,7 +1579,7 @@ impl App {
                 .active
                 .as_ref()
                 .and_then(|key| self.accounts.iter().find(|a| a.key() == *key))
-                .and_then(|a| a.usage.as_ref())
+                .and_then(Account::current_usage)
                 .and_then(|usage| usage.available(now))
                 .is_some_and(|(five, week)| five.min(week) >= self.prefs.auto_switch_percent)
             {
@@ -1568,7 +1601,7 @@ impl App {
                 {
                     return None;
                 }
-                model::better_quota(account.usage.as_ref(), now, low).map(|score| (score, key))
+                model::better_quota(account.current_usage(), now, low).map(|score| (score, key))
             })
             .max_by_key(|(score, _)| *score)
             .map(|(_, key)| key)
@@ -1598,7 +1631,7 @@ impl App {
             .accounts
             .iter()
             .filter(|a| self.active.as_deref() == Some(a.key().as_str()))
-            .filter_map(|a| a.usage.as_ref())
+            .filter_map(Account::current_usage)
             .any(|usage| usage.expired(now) != usage.expired(self.clock))
         {
             self.next_active = timer;
@@ -1614,6 +1647,14 @@ impl App {
             match request {
                 Request::Switch { key, automatic, .. } => {
                     if let Some(account) = self.accounts.iter().find(|a| a.key() == key).cloned() {
+                        if account.deactivated_at().is_some() {
+                            self.status(&session::AccountDeactivated.to_string());
+                            self.mcp_switch_finished(
+                                &key,
+                                &Err(io::Error::other(session::AccountDeactivated)),
+                            );
+                            return;
+                        }
                         if automatic && !self.can_auto_switch_to(&account, now) {
                             self.auto_switch.tried.remove(&key);
                             return;
@@ -1650,7 +1691,7 @@ impl App {
                             let result = session::verify_phone(&account, &cancel, &|message| {
                                 post(&tx, Event::Progress(message.to_owned()));
                             });
-                            post(&tx, Event::PhoneVerificationFinished(result));
+                            post(&tx, Event::PhoneVerificationFinished(key, result));
                         });
                     }
                 }
@@ -1667,14 +1708,17 @@ impl App {
         if self.queued.is_none() && self.queue_threshold_switch(now) {
             return;
         }
-        for account in &self.accounts {
+        for account in self
+            .accounts
+            .iter()
+            .filter(|a| a.deactivated_at().is_none())
+        {
             let key = account.key();
             if self.active.as_deref() == Some(&key) {
                 continue;
             }
             let quota_due = account
-                .usage
-                .as_ref()
+                .current_usage()
                 .and_then(|usage| self.inactive_deadline(&key, usage, now, timer))
                 .is_some_and(|at| at <= timer);
             let plan_due = self
@@ -1684,8 +1728,7 @@ impl App {
                 continue;
             }
             let expired = account
-                .usage
-                .as_ref()
+                .current_usage()
                 .map_or([None; 2], |usage| usage.expired(now));
             self.next_plan_job = timer + Duration::from_secs(60);
             let account = account.clone();
@@ -1705,11 +1748,28 @@ impl App {
         mut check: AccountCheck,
         background: bool,
     ) -> io::Result<()> {
+        if check
+            .limits
+            .as_ref()
+            .is_err_and(session::is_account_deactivated)
+        {
+            self.record_access(key, true);
+            return check.limits.map(drop);
+        }
         let Some(account) = self.accounts.iter_mut().find(|a| a.key() == key) else {
             return check.limits.map(drop);
         };
         let mut ended = false;
-        let mut changed = false;
+        let checked_at = check
+            .limits
+            .as_ref()
+            .map_or_else(|_| model::now(), |usage| usage.checked_at);
+        let mut changed = (check.fresh_login || check.limits.is_ok())
+            && account.observe_access(false, checked_at);
+        if changed {
+            self.retries.remove(key);
+            self.plan_retries.remove(key);
+        }
         if let Some(observation) = check.subscription {
             self.plan_retries.remove(key);
             let old = account.subscription.current();
@@ -1734,7 +1794,7 @@ impl App {
         let mut recovered = false;
         if let Ok(usage) = &mut check.limits {
             self.stats.observe(&self.dir, key, usage);
-            if let Some(old) = &account.usage {
+            if let Some(old) = account.current_usage() {
                 usage.five_hour = usage.five_hour.or(old.five_hour);
                 usage.weekly = usage.weekly.or(old.weekly);
             }
@@ -1751,14 +1811,8 @@ impl App {
             }
         }
         if changed {
-            self.stats.invalidate();
             let name = (ended || recovered).then(|| account.name().to_owned());
-            if let Err(error) = store::save(&self.dir, &self.accounts, false) {
-                self.status(&local_format!(
-                    "Could not save account data. {error}",
-                    "Не удалось сохранить данные аккаунта. {error}"
-                ));
-            }
+            self.save_observations();
             if let Some(name) = name {
                 if ended {
                     self.notify(
@@ -1787,6 +1841,26 @@ impl App {
         check.limits.map(drop)
     }
 
+    fn save_observations(&mut self) {
+        self.stats.invalidate();
+        if let Err(error) = store::save(&self.dir, &self.accounts, false) {
+            self.status(&local_format!(
+                "Could not save account data. {error}",
+                "Не удалось сохранить данные аккаунта. {error}"
+            ));
+        }
+    }
+
+    fn record_access(&mut self, key: &str, deactivated: bool) {
+        if let Some(account) = self.accounts.iter_mut().find(|a| a.key() == key)
+            && account.observe_access(deactivated, model::now())
+        {
+            self.retries.remove(key);
+            self.plan_retries.remove(key);
+            self.save_observations();
+        }
+    }
+
     fn event(&mut self, event: Event) {
         match event {
             Event::Action(action) => self.action(action),
@@ -1813,6 +1887,9 @@ impl App {
             Event::PingResult(key, result) => {
                 match result.and_then(|check| self.record_check(&key, check, false)) {
                     Ok(()) => {}
+                    Err(error) if session::is_account_deactivated(&error) => {
+                        self.record_access(&key, true)
+                    }
                     Err(error) => {
                         let expired = self
                             .accounts
@@ -1842,14 +1919,22 @@ impl App {
                 self.next_active = Instant::now() + Duration::from_secs(60);
                 self.status(&message);
             }
-            Event::PhoneVerificationFinished(result) => {
+            Event::PhoneVerificationFinished(key, result) => {
                 self.finish();
                 match result {
-                    Ok(()) => self.status(tr(
-                        "Verification sign-in complete.",
-                        "Вход для проверки телефона завершён.",
-                    )),
-                    Err(error) => self.status(&error.to_string()),
+                    Ok(()) => {
+                        self.record_access(&key, false);
+                        self.status(tr(
+                            "Verification sign-in complete.",
+                            "Вход для проверки телефона завершён.",
+                        ));
+                    }
+                    Err(error) => {
+                        if session::is_account_deactivated(&error) {
+                            self.record_access(&key, true);
+                        }
+                        self.status(&error.to_string());
+                    }
                 }
             }
             Event::Active(result) => {
@@ -1874,6 +1959,10 @@ impl App {
             }
             Event::Inactive(key, expired, result) => {
                 self.finish();
+                if result.as_ref().is_err_and(session::is_account_deactivated) {
+                    self.record_access(&key, true);
+                    return;
+                }
                 let has_plan = result
                     .as_ref()
                     .is_ok_and(|check| check.subscription.is_some());
@@ -1892,6 +1981,7 @@ impl App {
                 let (seconds, note) =
                     match result.and_then(|check| self.record_check(&key, check, true)) {
                         Ok(()) => (300, ""),
+                        Err(e) if session::is_account_deactivated(&e) => return,
                         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                             (1800, tr("Sign-in blocked", "Вход ограничен"))
                         }
@@ -1914,6 +2004,8 @@ impl App {
                 let managed = self.lease.as_ref().is_some_and(|lease| lease.key == key);
                 if result.is_ok() {
                     self.active = Some(key.clone());
+                } else if result.as_ref().is_err_and(session::is_account_deactivated) {
+                    self.record_access(&key, true);
                 }
                 self.mcp_switch_finished(&key, &result);
                 match result {
@@ -2222,6 +2314,14 @@ impl App {
                     return;
                 }
                 if let Some(key) = self.selected_key() {
+                    if self
+                        .accounts
+                        .iter()
+                        .any(|a| a.key() == key && a.deactivated_at().is_some())
+                    {
+                        self.status(&session::AccountDeactivated.to_string());
+                        return;
+                    }
                     self.enqueue(
                         Request::Switch {
                             key,
@@ -2274,8 +2374,16 @@ impl App {
                 if self.interactive() {
                     return;
                 }
-                let keys = if all {
-                    self.order.clone()
+                let keys: Vec<_> = if all {
+                    self.order
+                        .iter()
+                        .filter(|key| {
+                            self.accounts
+                                .iter()
+                                .any(|a| a.key() == **key && a.deactivated_at().is_none())
+                        })
+                        .cloned()
+                        .collect()
                 } else {
                     self.selected_key().into_iter().collect()
                 };
@@ -2416,6 +2524,7 @@ impl App {
             {
                 if old.key() == key {
                     account.usage = old.usage.take();
+                    account.access = old.access;
                     account.subscription = std::mem::take(&mut old.subscription);
                 }
                 account.subscription.expected_end = expected;
@@ -2587,6 +2696,7 @@ mod tests {
                     ))
                 } else {
                     Ok(AccountCheck {
+                        fresh_login: false,
                         subscription: None,
                         billing: None,
                         limits: Ok(Usage::default()),
@@ -2620,6 +2730,7 @@ mod tests {
             &cancel,
             |_, _| {
                 Ok(AccountCheck {
+                    fresh_login: false,
                     subscription: None,
                     billing: None,
                     limits: Ok(Usage::default()),

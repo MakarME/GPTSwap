@@ -564,7 +564,7 @@ pub fn public_account(account: &Account, active: bool, now: u64) -> io::Result<V
                 "awaiting_recheck":reset.is_some_and(|at| at <= now)})
         })
     }
-    let usage = account.usage.as_ref();
+    let usage = account.current_usage();
     let id = crypto::account_id(&account.key())?;
     let label = if account.label.is_empty() {
         format!("Account {}", &id[..8])
@@ -572,6 +572,8 @@ pub fn public_account(account: &Account, active: bool, now: u64) -> io::Result<V
         account.label.clone()
     };
     Ok(json!({"account_id":id,"label":label,"active":active,
+        "deactivated":account.deactivated_at().is_some(),
+        "deactivated_at_unix":account.deactivated_at(),
         "available": usage.and_then(|u| u.available(now)).is_some(),
         "checked_at_unix":usage.map(|u| u.checked_at),
         "checked_seconds_ago":usage.map(|u| now.saturating_sub(u.checked_at)),
@@ -594,7 +596,7 @@ pub fn select<'a>(
         {
             continue;
         }
-        if let Some((five, week)) = account.usage.as_ref().and_then(|u| u.available(now))
+        if let Some((five, week)) = account.current_usage().and_then(|u| u.available(now))
             && five >= args.min_five_hour_percent
             && week >= args.min_weekly_percent
         {
