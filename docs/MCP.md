@@ -19,3 +19,5 @@ claude mcp add --transport stdio --scope user gptswap -- "C:\Tools\GPTSwap\GPTSw
 Save the returned `lease_id`. Wait for `ready` before starting work. Release the reservation when done. The default is 30 minutes.
 
 If a switch fails, `get_status` can show the component and step in `error_detail`.
+
+GPTSwap closes its MCP connections during an app update. Reconnect GPTSwap in your client after the restart if needed.

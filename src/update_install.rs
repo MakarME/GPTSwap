@@ -21,8 +21,8 @@ use windows_sys::Win32::{
         MoveFileExW, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
     },
     System::Threading::{
-        CreateEventW, EVENT_MODIFY_STATE, OpenEventW, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
-        WaitForMultipleObjects, WaitForSingleObject,
+        CreateEventW, EVENT_MODIFY_STATE, OpenEventW, OpenProcess, PROCESS_SYNCHRONIZE, ResetEvent,
+        SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     },
 };
 
@@ -32,6 +32,24 @@ const NEXT: &str = "next.exe";
 const BACKUP: &str = "previous.exe";
 const RETIRED: &str = "replaced.exe";
 const COMPLETE: &str = "installed";
+
+struct StopMcp(OwnedHandle);
+
+impl StopMcp {
+    fn request() -> io::Result<Self> {
+        let signal = crate::mcp_pipe::Endpoint::current()?.update_signal()?;
+        if unsafe { SetEvent(signal.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(signal))
+    }
+}
+
+impl Drop for StopMcp {
+    fn drop(&mut self) {
+        unsafe { ResetEvent(self.0.as_raw_handle()) };
+    }
+}
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -336,7 +354,11 @@ pub fn apply(args: &[OsString]) -> io::Result<()> {
     let parent = process(pid)?;
     let ready = event(&name, "-handoff", false)?;
     let (_guard, running) = native::instance_marker()?;
-    if !running || unsafe { SetEvent(ready.as_raw_handle()) } == 0 {
+    if !running {
+        return Err(invalid());
+    }
+    let _mcp_stop = StopMcp::request()?;
+    if unsafe { SetEvent(ready.as_raw_handle()) } == 0 {
         return Err(invalid());
     }
     match unsafe { WaitForSingleObject(parent.as_raw_handle(), 60_000) } {
@@ -355,6 +377,7 @@ pub fn apply(args: &[OsString]) -> io::Result<()> {
     let mut backed_up = false;
     let result = (|| {
         verify_next(&next, digest)?;
+        native::drain_update_peers(target)?;
         fs::copy(target, &previous)?;
         backed_up = true;
         replace(&next, target, &stage.join(RETIRED))?;

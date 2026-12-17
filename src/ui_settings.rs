@@ -10,6 +10,12 @@ pub(super) enum UpdateState {
     Failed(String),
 }
 
+impl UpdateState {
+    pub(super) fn installing(&self) -> bool {
+        matches!(self, Self::Downloading | Self::Restarting)
+    }
+}
+
 impl App {
     pub(super) fn reset_threshold_switch(&mut self) {
         if matches!(
@@ -138,7 +144,7 @@ impl App {
         let tx = self.tx.clone();
         match &self.update {
             UpdateState::Available(release) => {
-                if self.interactive() || self.mcp_reserved() {
+                if self.switch_in_progress() {
                     self.update_busy_message();
                     return;
                 }
@@ -175,7 +181,7 @@ impl App {
         self.update = UpdateState::Available(release);
         self.render_update();
         match staged {
-            Ok(_) if self.interactive() || self.mcp_reserved() => self.update_busy_message(),
+            Ok(_) if self.switch_in_progress() => self.update_busy_message(),
             Ok(staged) => match staged.restart() {
                 Ok(()) => {
                     self.update = UpdateState::Restarting;
@@ -192,9 +198,13 @@ impl App {
         self.label(
             "updateStatus",
             tr(
-                "Finish the current GPTSwap operation or release the MCP reservation first.",
-                "Завершите текущую операцию GPTSwap или снимите бронь MCP.",
+                "Wait for the account switch to finish.",
+                "Дождитесь завершения смены аккаунта.",
             ),
         );
+    }
+
+    fn switch_in_progress(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.kind == Job::Switch)
     }
 }

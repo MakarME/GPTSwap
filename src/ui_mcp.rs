@@ -5,6 +5,9 @@ impl App {
         if !self.prefs.mcp_enabled {
             return mcp::disabled();
         }
+        if self.update.installing() {
+            return mcp::updating();
+        }
         self.expire_lease();
         let Some(name) = request["tool"].as_str() else {
             return mcp::failure("invalid_arguments", "Missing tool name.");

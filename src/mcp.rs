@@ -8,17 +8,25 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Read, Write},
-    os::windows::process::CommandExt,
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     process::{Command, Stdio},
+    ptr::null,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_FILE_NOT_FOUND,
+    Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0},
     Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
     System::{
         Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
-        Threading::DETACHED_PROCESS,
+        Threading::{
+            CreateEventW, DETACHED_PROCESS, INFINITE, SetEvent, WaitForMultipleObjects,
+            WaitForSingleObject,
+        },
     },
 };
 
@@ -38,29 +46,23 @@ pub fn has_stdio_transport() -> bool {
 
 pub fn run() -> io::Result<()> {
     let endpoint = Endpoint::current()?;
+    let stop = endpoint.update_signal()?;
+    if unsafe { WaitForSingleObject(stop.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+        return Ok(());
+    }
     let client_id = crypto::lease_id()?;
     let mut protocol = Protocol::default();
-    let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    let mut line = Vec::new();
+    let (input, ready) = read_stdio()?;
+    let signals = [stop.as_raw_handle(), ready.as_raw_handle()];
     loop {
-        line.clear();
-        let read = (&mut input)
-            .take((crate::mcp_pipe::MAX_MESSAGE + 1) as u64)
-            .read_until(b'\n', &mut line)?;
-        if read == 0 {
+        let Some(line) = next_input(&input, &signals)? else {
             return Ok(());
-        }
-        if read > crate::mcp_pipe::MAX_MESSAGE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MCP request exceeds size limit",
-            ));
-        }
+        };
         let response = match serde_json::from_slice(&line) {
             Ok(value) => protocol.request(value, |name, args| {
                 let request = json!({"tool": name, "args": args, "client_id": client_id});
-                invoke(&endpoint, &request).unwrap_or_else(|_| {
+                invoke(&endpoint, &stop, &request).unwrap_or_else(|_| {
                     failure(
                         "host_unavailable",
                         "GPTSwap did not answer. Open GPTSwap locally and retry.",
@@ -77,13 +79,61 @@ pub fn run() -> io::Result<()> {
     }
 }
 
-fn invoke(endpoint: &Endpoint, request: &Value) -> io::Result<Value> {
+type StdioInput = mpsc::Receiver<io::Result<Option<Vec<u8>>>>;
+
+fn read_stdio() -> io::Result<(StdioInput, Arc<OwnedHandle>)> {
+    let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let ready = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
+    let wake = ready.clone();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            let result = (&mut input)
+                .take((crate::mcp_pipe::MAX_MESSAGE + 1) as u64)
+                .read_until(b'\n', &mut line)
+                .and_then(|length| match length {
+                    0 => Ok(None),
+                    length if length <= crate::mcp_pipe::MAX_MESSAGE => Ok(Some(line)),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MCP request exceeds size limit",
+                    )),
+                });
+            let finished = !matches!(result, Ok(Some(_)));
+            if sender.send(result).is_err()
+                || unsafe { SetEvent(wake.as_raw_handle()) } == 0
+                || finished
+            {
+                return;
+            }
+        }
+    })?;
+    Ok((receiver, ready))
+}
+
+fn next_input(input: &StdioInput, signals: &[HANDLE; 2]) -> io::Result<Option<Vec<u8>>> {
+    match unsafe { WaitForMultipleObjects(signals.len() as u32, signals.as_ptr(), 0, INFINITE) } {
+        WAIT_OBJECT_0 => Ok(None),
+        state if state == WAIT_OBJECT_0 + 1 => input.recv().unwrap_or(Ok(None)),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn invoke(endpoint: &Endpoint, stop: &OwnedHandle, request: &Value) -> io::Result<Value> {
     match endpoint.call(request) {
         Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {}
         result => return result,
     }
     if !store::load_preferences(&store::directory()?)?.mcp_enabled {
         return Ok(disabled());
+    }
+    if unsafe { WaitForSingleObject(stop.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+        return Ok(updating());
     }
     let mut host = Command::new(std::env::current_exe()?)
         .arg("--mcp-host")
@@ -94,7 +144,9 @@ fn invoke(endpoint: &Endpoint, request: &Value) -> io::Result<Value> {
         .spawn()?;
     let end = Instant::now() + Duration::from_secs(6);
     loop {
-        thread::sleep(Duration::from_millis(100));
+        if unsafe { WaitForSingleObject(stop.as_raw_handle(), 100) } == WAIT_OBJECT_0 {
+            return Ok(updating());
+        }
         match endpoint.call(request) {
             Err(error)
                 if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
@@ -202,6 +254,13 @@ pub fn failure(code: &str, message: &str) -> Value {
 
 pub fn disabled() -> Value {
     failure("mcp_disabled", "MCP is disabled in GPTSwap Settings.")
+}
+
+pub fn updating() -> Value {
+    failure(
+        "update_in_progress",
+        "GPTSwap is installing an update. Reconnect after it restarts.",
+    )
 }
 
 fn tool(
@@ -572,6 +631,30 @@ pub fn fresh_active_usage(usage: Option<&Usage>, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_shutdown_takes_priority_over_pending_mcp_input() -> io::Result<()> {
+        let make_event = || {
+            let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe { OwnedHandle::from_raw_handle(event) })
+        };
+        let stop = make_event()?;
+        let ready = make_event()?;
+        let signals = [stop.as_raw_handle(), ready.as_raw_handle()];
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(Ok(Some(b"queued request".to_vec()))).unwrap();
+        assert_ne!(unsafe { SetEvent(ready.as_raw_handle()) }, 0);
+        assert_ne!(unsafe { SetEvent(stop.as_raw_handle()) }, 0);
+        assert_eq!(next_input(&receiver, &signals)?, None);
+        assert_eq!(
+            next_input(&receiver, &signals)?,
+            Some(b"queued request".to_vec())
+        );
+        Ok(())
+    }
 
     #[test]
     fn negotiates_stdio_and_displays_machine_readable_tool_results() {

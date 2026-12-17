@@ -4,7 +4,7 @@ use crate::store::wide;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io,
+    io::{self, Read},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -417,11 +417,105 @@ fn process_entries() -> io::Result<Vec<ProcessEntry>> {
     }
 }
 
-fn process_image(handle: HANDLE) -> io::Result<String> {
+fn process_path(handle: HANDLE) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     ok(unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) })?;
-    Ok(String::from_utf16_lossy(&path[..len as usize]).to_ascii_lowercase())
+    Ok(OsString::from_wide(&path[..len as usize]).into())
+}
+
+fn process_image(handle: HANDLE) -> io::Result<String> {
+    Ok(process_path(handle)?.to_string_lossy().to_ascii_lowercase())
+}
+
+fn is_gptswap_image(path: &Path) -> bool {
+    // Older MCP adapters had no shutdown event. Identify their binaries before stopping them.
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+        .is_ok()
+        && bytes.len() as u64 <= LIMIT
+        && bytes.starts_with(b"MZ")
+        && [
+            b"MakarME/GPTSwap".as_slice(),
+            b"GPTSwap-mcp-v1-",
+            b"--mcp-host",
+        ]
+        .into_iter()
+        .all(|marker| bytes.windows(marker.len()).any(|part| part == marker))
+}
+
+pub fn drain_update_peers(target: &Path) -> io::Result<()> {
+    let target = std::fs::canonicalize(target)?;
+    let name = target
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let sid = crate::mcp_pipe::user_sid(unsafe { GetCurrentProcess() })?;
+    let mut session = 0;
+    ok(unsafe { ProcessIdToSessionId(std::process::id(), &mut session) })?;
+    let started = Instant::now();
+    let mut quiet = None;
+    loop {
+        let mut running = false;
+        for entry in process_entries()?.into_iter().filter(|entry| {
+            entry.pid != std::process::id()
+                && (entry.name == name
+                    || entry.name.starts_with("gptswap")
+                    || entry.name == "updater.exe")
+        }) {
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    entry.pid,
+                )
+            };
+            if handle.is_null() {
+                continue;
+            }
+            let process = owned(handle);
+            let mut candidate_session = 0;
+            if unsafe { ProcessIdToSessionId(entry.pid, &mut candidate_session) } == 0
+                || candidate_session != session
+                || crate::mcp_pipe::user_sid(handle).as_deref().ok() != Some(sid.as_str())
+            {
+                continue;
+            }
+            let Ok(path) = process_path(handle).and_then(std::fs::canonicalize) else {
+                continue;
+            };
+            if path != target && !is_gptswap_image(&path) {
+                continue;
+            }
+            if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+                continue;
+            }
+            running = true;
+            if started.elapsed() >= Duration::from_secs(1) {
+                terminate_verified_process(entry.pid, &process)?;
+            }
+        }
+        if running {
+            quiet = None;
+        } else if quiet.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(200) {
+            return Ok(());
+        }
+        if started.elapsed() >= Duration::from_secs(6) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                tr(
+                    "The previous GPTSwap processes did not stop.",
+                    "Предыдущие процессы GPTSwap не завершились.",
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn desktop_package(handle: HANDLE) -> bool {
@@ -540,12 +634,12 @@ pub fn desktop_inventory() -> io::Result<(usize, usize)> {
     Ok((processes.len(), count))
 }
 
-fn terminate_verified_process(process: &DesktopProcess) -> io::Result<()> {
-    let verified = process.handle.as_raw_handle();
+fn terminate_verified_process(pid: u32, process: &OwnedHandle) -> io::Result<()> {
+    let verified = process.as_raw_handle();
     if unsafe { WaitForSingleObject(verified, 0) } == WAIT_OBJECT_0 {
         return Ok(());
     }
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, process.pid) };
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
     let result = if handle.is_null() {
         Err(io::Error::last_os_error())
     } else {
@@ -593,7 +687,7 @@ fn terminate_desktop() -> io::Result<()> {
                 }) {
                     continue;
                 }
-                terminate_verified_process(&process).map_err(|error| {
+                terminate_verified_process(process.pid, &process.handle).map_err(|error| {
                     io::Error::other(local_format!(
                         "Could not stop the ChatGPT Desktop process (PID {}). {error}",
                         "Не удалось завершить процесс ChatGPT Desktop (PID {}). {error}",
@@ -710,16 +804,10 @@ mod tests {
             let _ = child.wait();
             panic!("Could not open the test process: {error}");
         }
-        let mut process = DesktopProcess {
-            pid: child.id(),
-            handle: owned(handle),
-            packaged: false,
-        };
-        process.pid = std::process::id();
-        let mismatch = terminate_verified_process(&process);
-        process.pid = child.id();
-        let stopped = terminate_verified_process(&process);
-        let state = unsafe { WaitForSingleObject(process.handle.as_raw_handle(), 5000) };
+        let process = owned(handle);
+        let mismatch = terminate_verified_process(std::process::id(), &process);
+        let stopped = terminate_verified_process(child.id(), &process);
+        let state = unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
         if state != WAIT_OBJECT_0 {
             let _ = child.kill();
         }
@@ -728,6 +816,6 @@ mod tests {
         assert!(stopped.is_ok());
         assert_eq!(state, WAIT_OBJECT_0);
         assert_eq!(result.code(), Some(1));
-        assert!(terminate_verified_process(&process).is_ok());
+        assert!(terminate_verified_process(child.id(), &process).is_ok());
     }
 }

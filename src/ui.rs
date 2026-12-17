@@ -1240,7 +1240,7 @@ impl App {
                 Rwidget_invalidate(self.table);
             }
         }
-        let busy = self.interactive();
+        let busy = self.interactive() || self.update.installing();
         let reserved = self.mcp_reserved();
         self.enabled("switch", !busy && !reserved && !self.order.is_empty());
         self.enabled("ping", !busy && self.selection.is_some());
@@ -1351,6 +1351,9 @@ impl App {
     }
 
     fn poll_deadline(&self, wall: u64, now: Instant) -> Option<Instant> {
+        if self.update.installing() {
+            return None;
+        }
         let lease = self.lease_deadline();
         if self.job.is_some() {
             return lease;
@@ -1529,13 +1532,7 @@ impl App {
     }
 
     fn queue_threshold_switch(&mut self, now: u64) -> bool {
-        if !self.prefs.auto_switch
-            || self.mcp_reserved()
-            || matches!(
-                self.update,
-                UpdateState::Downloading | UpdateState::Restarting
-            )
-        {
+        if !self.prefs.auto_switch || self.mcp_reserved() {
             return false;
         }
         if self.auto_switch.source != self.active {
@@ -1591,6 +1588,9 @@ impl App {
     }
 
     fn poll(&mut self) {
+        if self.update.installing() {
+            return;
+        }
         self.expire_lease();
         let now = model::now();
         let timer = Instant::now();
@@ -2018,6 +2018,15 @@ impl App {
 
     fn action(&mut self, action: Action) {
         match action {
+            Action::Switch
+            | Action::AutoSwitch
+            | Action::ForceSwitch
+            | Action::Ping(_)
+            | Action::VerifyPhone
+                if self.update.installing() =>
+            {
+                self.status(tr("Installing the update…", "Устанавливаю обновление…"));
+            }
             Action::ReleaseMcpLease => {
                 let result = self.release_lease();
                 if result["ok"] != true {

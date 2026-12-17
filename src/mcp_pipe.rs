@@ -47,7 +47,7 @@ impl Drop for Local {
     }
 }
 
-fn user_sid(process: HANDLE) -> io::Result<String> {
+pub(crate) fn user_sid(process: HANDLE) -> io::Result<String> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
@@ -104,6 +104,14 @@ impl Endpoint {
             sid,
             session,
         })
+    }
+
+    pub(crate) fn update_signal(&self) -> io::Result<OwnedHandle> {
+        let name = wide(OsStr::new(&format!(
+            r"Local\GPTSwap-update-{}-{}",
+            self.sid, self.session
+        )));
+        handle(unsafe { CreateEventW(null(), 1, 0, name.as_ptr()) })
     }
 
     pub fn call(&self, request: &Value) -> io::Result<Value> {
