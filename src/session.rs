@@ -21,7 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::{Foundation::HWND, System::Threading::CREATE_NO_WINDOW};
 
 const LOGIN_SCRIPT: &str = include_str!("../login.js");
 pub const PHONE_REQUIRED: [&str; 2] = [
@@ -305,6 +305,17 @@ impl Wire {
             .filter(|(done, _)| done == id)
             .map(|(_, success)| *success)
     }
+
+    fn cancel_login(&mut self, id: &str) {
+        if self.login_result(id).is_none() {
+            let _ = self.call(
+                "account/login/cancel",
+                json!({"loginId":id}),
+                None,
+                Duration::from_secs(1),
+            );
+        }
+    }
 }
 
 struct Server {
@@ -443,24 +454,24 @@ struct Browser {
     process: native::EdgeProcess,
     cache: PathBuf,
     session: String,
+    phone_window: Option<HWND>,
 }
 impl Browser {
     fn open(url: &str, can_show_window: bool) -> io::Result<Self> {
-        let cache = (0..40)
-            .find_map(|n| {
-                let path = std::env::temp_dir().join(format!(
-                    "gptswap-edge-{}-{}-{n}",
-                    std::process::id(),
-                    model::now()
-                ));
-                fs::create_dir(&path).ok().map(|()| path)
-            })
-            .ok_or_else(|| {
-                io::Error::other(tr(
-                    "Could not create a temporary Edge folder.",
-                    "Не удалось создать временную папку Edge.",
-                ))
-            })?;
+        let cache = std::env::temp_dir().join(format!(
+            "gptswap-edge-{}-{}",
+            std::process::id(),
+            crypto::lease_id()?,
+        ));
+        fs::create_dir(&cache).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                local_format!(
+                    "Could not create a temporary Edge folder. {error}",
+                    "Не удалось создать временную папку Edge. {error}",
+                ),
+            )
+        })?;
         let started =
             native::edge_path().and_then(|edge| native::EdgeProcess::start(&edge, &cache));
         let (process, read, write) = match started {
@@ -475,6 +486,7 @@ impl Browser {
             process,
             cache,
             session: String::new(),
+            phone_window: None,
         };
         browser.browser_call("Browser.getVersion", Value::Null, Duration::from_secs(12))?;
         let target_options = if can_show_window {
@@ -488,7 +500,7 @@ impl Browser {
             Duration::from_secs(6),
         )?;
         if can_show_window {
-            native::edge_visibility(browser.process.pid, false);
+            let _ = native::edge_visibility(browser.process.pid, false);
         }
         let target = target["targetId"].as_str().ok_or_else(|| {
             io::Error::other(tr("Edge did not open a tab.", "Edge не открыл вкладку."))
@@ -508,6 +520,23 @@ impl Browser {
             .to_owned();
         browser.call("Page.navigate", json!({"url":url}))?;
         Ok(browser)
+    }
+
+    fn show_phone_window(&mut self) -> io::Result<()> {
+        self.phone_window = Some(native::edge_visibility(self.process.pid, true).ok_or_else(
+            || {
+                io::Error::other(tr(
+                    "Could not show the phone verification window.",
+                    "Не удалось показать окно ввода телефона.",
+                ))
+            },
+        )?);
+        Ok(())
+    }
+
+    fn phone_window_closed(&self) -> bool {
+        self.phone_window
+            .is_some_and(|window| !native::edge_window_open(window, self.process.pid))
     }
 
     fn browser_call(
@@ -552,8 +581,13 @@ impl Browser {
 }
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.wire.send(&json!({"id":0,"method":"Browser.close"}));
-        self.process.close();
+        let graceful = !self.phone_window_closed()
+            && self.process.exit_code(0).is_none()
+            && self
+                .wire
+                .send(&json!({"id":0,"method":"Browser.close"}))
+                .is_ok();
+        self.process.close(graceful);
         // This path is created exclusively by this Browser instance.
         let _ = fs::remove_dir_all(&self.cache);
     }
@@ -615,7 +649,6 @@ fn browser_login(
     let mut attempted = Vec::with_capacity(5);
     let mut deadline = Instant::now() + Duration::from_secs(45);
     let mut progress = Instant::now();
-    let mut phone_open = false;
     while Instant::now() < deadline {
         cancel.check()?;
         if let Some(success) = server.wire.as_mut().unwrap().login_result(id) {
@@ -628,16 +661,34 @@ fn browser_login(
                 )))
             };
         }
-        let state = match browser.inspect("inspect", Some(&account.email)) {
+        let closed = || {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                tr(
+                    "Phone verification cancelled: the browser window was closed.",
+                    "Подтверждение телефона отменено: окно браузера закрыто.",
+                ),
+            )
+        };
+        let state = match if browser.phone_window_closed() {
+            Err(closed())
+        } else {
+            browser.inspect("inspect", Some(&account.email))
+        } {
             Ok(value) => value,
             Err(error) => {
                 thread::sleep(Duration::from_millis(500));
                 if server.wire.as_mut().unwrap().login_result(id) == Some(true) {
                     return Ok(());
                 }
-                return Err(error);
+                return Err(if browser.phone_window_closed() {
+                    closed()
+                } else {
+                    error
+                });
             }
         };
+        let phone_open = browser.phone_window.is_some();
         let stage = state["stage"].as_str().unwrap_or_default();
         if stage == "phone" && !phone_open {
             let Some(report) = report else {
@@ -649,14 +700,8 @@ fn browser_login(
                     ),
                 ));
             };
-            if !native::edge_visibility(browser.process.pid, true) {
-                return Err(io::Error::other(tr(
-                    "Could not show the phone verification window.",
-                    "Не удалось показать окно ввода телефона.",
-                )));
-            }
+            browser.show_phone_window()?;
             report(tr(PHONE_REQUIRED[0], PHONE_REQUIRED[1]));
-            phone_open = true;
             deadline = Instant::now() + Duration::from_secs(900);
         } else if stage == "challenge" {
             return Err(io::Error::new(
@@ -748,10 +793,10 @@ fn authenticate(
             "Codex вернул неожиданный адрес входа.",
         ))),
     };
-    if server.wire.as_mut().unwrap().login_result(id).is_none() {
-        let _ = server.call("account/login/cancel", json!({"loginId":id}));
+    if let Err(error) = result {
+        server.wire.as_mut().unwrap().cancel_login(id);
+        return Err(error);
     }
-    result?;
     let identity = server.identity()?;
     if identity.email.as_deref() != Some(account.key().as_str()) {
         return Err(io::Error::other(tr(
@@ -909,6 +954,87 @@ pub enum ChatContinuation {
 mod tests {
     use super::*;
     use std::io::{Cursor, ErrorKind};
+
+    #[test]
+    fn an_abandoned_login_sends_cancel_for_its_callback() -> io::Result<()> {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let (requests, request) = io::pipe()?;
+        let (responses, mut response) = io::pipe()?;
+        let worker = thread::spawn(move || -> io::Result<()> {
+            let mut request = String::new();
+            BufReader::new(requests).read_line(&mut request)?;
+            let request: Value = serde_json::from_str(&request)?;
+            assert_eq!(request["method"], "account/login/cancel");
+            assert_eq!(request["params"]["loginId"], "closed-window");
+            drop(listener);
+            writeln!(response, "{}", json!({"id":request["id"],"result":{}}))
+        });
+        let mut codex = Wire::new(responses, request, b'\n', "Mock Codex");
+        codex.cancel_login("closed-window");
+        drop(codex);
+        worker.join().unwrap()?;
+        TcpListener::bind(address)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Starts two disposable Edge sessions, one at a time"]
+    fn closing_phone_window_releases_edge_for_the_next_login() -> io::Result<()> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+        };
+
+        let mut browser = Browser::open("about:blank", true)?;
+        let evaluate = |browser: &mut Browser, attempt: &str| -> io::Result<()> {
+            let result = browser
+                .call(
+                    "Runtime.evaluate",
+                    json!({"expression":"1+1","returnByValue":true}),
+                )
+                .map_err(|error| io::Error::other(format!("{attempt}: {error}")))?;
+            assert_eq!(
+                result.pointer("/result/value").and_then(Value::as_u64),
+                Some(2)
+            );
+            Ok(())
+        };
+        evaluate(&mut browser, "First isolated Edge")?;
+        let cache = browser.cache.clone();
+        let pid = browser.process.pid;
+        let window = native::edge_visibility(pid, false)
+            .ok_or_else(|| io::Error::other("No window on the test browser"))?;
+        browser.phone_window = Some(window);
+        assert!(!browser.phone_window_closed());
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        if unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !browser.phone_window_closed() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(browser.phone_window_closed());
+        drop(browser);
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
+            WAIT_OBJECT_0
+        );
+        assert!(!cache.exists());
+
+        let mut next = Browser::open("about:blank", true)?;
+        assert_ne!(next.cache, cache);
+        evaluate(&mut next, "Second isolated Edge")
+    }
 
     #[test]
     fn cancellation_and_desktop_restart_are_mutually_exclusive() {

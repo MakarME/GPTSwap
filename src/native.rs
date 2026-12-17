@@ -283,10 +283,12 @@ impl EdgeProcess {
         (unsafe { GetExitCodeProcess(handle, &mut code) } != 0).then_some(code)
     }
 
-    pub fn close(&self) {
+    pub fn close(&self, graceful: bool) {
         let handle = self.process.as_raw_handle();
         unsafe {
-            WaitForSingleObject(handle, 1500);
+            if graceful {
+                WaitForSingleObject(handle, 1500);
+            }
             TerminateJobObject(self.job.as_raw_handle(), 1);
             WaitForSingleObject(handle, 1500);
         }
@@ -310,21 +312,24 @@ fn windows() -> Vec<(HWND, u32)> {
     entries
 }
 
-pub fn edge_visibility(pid: u32, visible: bool) -> bool {
-    let Some(window) = edge_window(pid) else {
-        return false;
-    };
+pub fn edge_visibility(pid: u32, visible: bool) -> Option<HWND> {
+    let window = edge_window(pid)?;
     unsafe {
         ShowWindowAsync(window, if visible { SW_RESTORE } else { SW_HIDE });
         if visible {
             SetForegroundWindow(window);
         }
     }
-    true
+    Some(window)
 }
 
 pub fn edge_window_visible(pid: u32) -> Option<bool> {
     edge_window(pid).map(|window| unsafe { IsWindowVisible(window) != 0 })
+}
+
+pub fn edge_window_open(window: HWND, pid: u32) -> bool {
+    let mut owner = 0;
+    (unsafe { GetWindowThreadProcessId(window, &mut owner) }) != 0 && owner == pid
 }
 
 fn edge_window(pid: u32) -> Option<HWND> {
