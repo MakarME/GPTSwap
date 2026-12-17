@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod billing;
 mod crypto;
 mod i18n;
 mod mcp;
 mod mcp_pipe;
 mod model;
 mod native;
+mod purchase;
 mod session;
 mod store;
 mod subscription;

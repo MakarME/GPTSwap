@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     model::{self, Account},
-    subscription::{Date, Plan, local_time},
+    subscription::{Billing, Date, Plan, local_time},
 };
 use raven::*;
 use std::{cell::RefCell, collections::BTreeMap, ffi::c_void};
@@ -30,6 +30,7 @@ struct Row {
     plan: Option<Plan>,
     duration: String,
     date: String,
+    billing: Option<Billing>,
     status: &'static str,
     tint: Color,
 }
@@ -49,33 +50,6 @@ impl App {
         }
     }
 
-    pub(in crate::ui) fn stats_view_changed(&mut self, plans: bool) {
-        self.stats.show_plans = plans;
-        self.stats.invalidate();
-        unsafe {
-            for (name, selected) in [("statsLimitsTab", !plans), ("statsPlansTab", plans)] {
-                Rbutton_set_style(
-                    self.widget(name),
-                    if selected {
-                        R_BUTTON_PRIMARY
-                    } else {
-                        R_BUTTON_DEFAULT
-                    },
-                );
-            }
-            for (name, show) in [
-                ("quotaStatsBody", !plans),
-                ("statsPeriods", !plans),
-                ("planStatsBody", plans),
-            ] {
-                Rwidget_set_visibility(
-                    self.widget(name),
-                    if show { R_VISIBLE } else { R_COLLAPSED },
-                );
-            }
-        }
-    }
-
     pub(super) fn render_subscription_stats(&self, accounts: &[&Account], now: u64) {
         let individual = self.stats.account.is_some();
         let panel = Panel::build(accounts, now, individual);
@@ -86,7 +60,7 @@ impl App {
         };
         self.label("planDetailTitle", detail);
         let hint = accounts.first().filter(|_| individual).map_or_else(
-            || tr("Select an account to see its timeline. The end date is optional in Edit account.", "Выберите аккаунт для просмотра ленты. Дату с сайта можно указать при редактировании аккаунта.").to_owned(),
+            || tr("Dates come from ChatGPT Billing. Select an account to see its timeline.", "Даты загружаются из раздела оплаты ChatGPT. Выберите аккаунт для просмотра ленты.").to_owned(),
             |account| detail_hint(account, now),
         );
         self.label("planDetailHint", &hint);
@@ -170,7 +144,12 @@ impl Panel {
             let date = sub
                 .expected_end
                 .or_else(|| ended.and_then(|(_, free)| free.expected_end));
-            let expected_at = date.and_then(Date::end_at);
+            let billing = sub
+                .billing
+                .or_else(|| ended.and_then(|(_, free)| free.billing));
+            let expected_at = billing
+                .map(|billing| billing.until)
+                .or_else(|| date.and_then(Date::end_at));
             let (status, tint) = if ended.is_some() {
                 (tr("Ended", "Завершилась"), CORAL)
             } else if sub.is_past_date() {
@@ -198,7 +177,11 @@ impl Panel {
             rows.push(Row {
                 name: account.name().to_owned(),
                 plan,
-                date: date.map_or_else(|| "—".into(), |date| date.to_string()),
+                date: billing.map_or_else(
+                    || date.map_or_else(|| "—".into(), |date| date.to_string()),
+                    |billing| local_time(billing.until),
+                ),
+                billing,
                 duration: observed
                     .map_or_else(|| "—".into(), |(from, to)| observed_duration(to - from)),
                 status,
@@ -227,9 +210,23 @@ impl Panel {
                     fraction: None,
                 },
                 Card {
-                    title: tr("Listed end", "Дата окончания на сайте"),
+                    title: match row.billing.and_then(|billing| billing.renews) {
+                        Some(true) => tr("Next renewal", "Дата продления"),
+                        Some(false) => tr("Billing period ends", "Конец оплаченного периода"),
+                        None => tr("Billing date", "Дата из раздела оплаты"),
+                    },
                     value: row.date.clone(),
-                    detail: tr("From the billing page", "Из раздела оплаты").into(),
+                    detail: if row.billing.is_some() {
+                        tr(
+                            "ChatGPT Billing · local time",
+                            "ChatGPT Billing · местное время",
+                        )
+                    } else if row.date != "—" {
+                        tr("Entered manually", "Указана вручную")
+                    } else {
+                        tr("Date unavailable", "Дата пока недоступна")
+                    }
+                    .into(),
                     fraction: None,
                 },
             ]
@@ -298,8 +295,9 @@ fn detail_hint(account: &Account, now: u64) -> String {
             local_time(free.first)
         );
         if let Some(end) = free
-            .expected_end
-            .and_then(Date::end_at)
+            .billing
+            .map(|billing| billing.until)
+            .or_else(|| free.expected_end.and_then(Date::end_at))
             .filter(|&end| end < paid.last)
         {
             detail.push_str(&local_format!(
@@ -312,7 +310,7 @@ fn detail_hint(account: &Account, now: u64) -> String {
     }
     let checked = local_time(current.last);
     if sub.is_past_date()
-        && let Some(end) = sub.expected_end.and_then(Date::end_at)
+        && let Some(end) = sub.end_at()
     {
         return local_format!(
             "Last paid check {checked} · At least {} past the listed date",
@@ -320,12 +318,7 @@ fn detail_hint(account: &Account, now: u64) -> String {
             observed_duration(current.last.saturating_sub(end))
         );
     }
-    if current.plan.paid()
-        && sub
-            .expected_end
-            .and_then(Date::end_at)
-            .is_some_and(|end| now >= end)
-    {
+    if current.plan.paid() && sub.end_at().is_some_and(|end| now >= end) {
         return local_format!(
             "Listed date passed · Last confirmed {checked} · Awaiting recheck",
             "Дата на сайте прошла · Последняя проверка {checked} · Ждём перепроверки"

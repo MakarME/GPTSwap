@@ -1,10 +1,10 @@
 use crate::i18n::local_format;
 use crate::i18n::tr;
 use crate::{
-    crypto,
+    billing, crypto,
     model::{self, Account, Usage},
     native, store,
-    subscription::{Observation, Plan},
+    subscription::{Billing, Observation, Plan},
     task_resume,
 };
 use serde_json::{Value, json};
@@ -377,7 +377,7 @@ impl Server {
         })
     }
 
-    fn check(&mut self, fresh_login_plan: Option<Plan>) -> AccountCheck {
+    fn check(&mut self, key: &str, fresh_login_plan: Option<Plan>) -> AccountCheck {
         let mut plan = fresh_login_plan;
         let limits = self
             .call("account/rateLimits/read", Value::Null)
@@ -393,12 +393,23 @@ impl Server {
                     ))
                 })
             });
+        let billing = if plan != Some(Plan::Free) && billing::due(key) {
+            self.call(
+                "getAuthStatus",
+                json!({"includeToken": true, "refreshToken": false}),
+            )
+            .ok()
+            .and_then(|auth| billing::read(&auth, plan))
+        } else {
+            None
+        };
         AccountCheck {
             subscription: plan.map(|plan| Observation {
                 plan,
                 at: model::now(),
             }),
             limits,
+            billing,
         }
     }
 }
@@ -411,6 +422,7 @@ struct Identity {
 pub struct AccountCheck {
     pub subscription: Option<Observation>,
     pub limits: io::Result<Usage>,
+    pub billing: Option<Billing>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -753,16 +765,14 @@ fn authenticate(
 pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Option<AccountCheck>)> {
     let mut server = Server::start(false)?;
     let email = server.identity()?.email;
-    let check = if email
+    let check = email
         .as_ref()
-        .is_some_and(|email| registered.contains(email))
-    {
-        // Account metadata may be cached in Desktop's credentials. Only record
-        // a plan from the live response unless we just authenticated this account.
-        Some(server.check(None))
-    } else {
-        None
-    };
+        .filter(|email| registered.contains(email))
+        .map(|key| {
+            // Account metadata may be cached in Desktop's credentials. Only record
+            // a plan from the live response unless we just authenticated this account.
+            server.check(key, None)
+        });
     Ok((email, check))
 }
 
@@ -770,7 +780,18 @@ pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<A
     let mut server = retry_connection(cancel, || Server::start(true))?;
     let plan = authenticate(&mut server, account, cancel, None)?;
     cancel.check()?;
-    Ok(server.check(plan))
+    Ok(server.check(&account.key(), plan))
+}
+
+pub fn verify_phone(
+    account: &Account,
+    cancel: &Cancellation,
+    status: &dyn Fn(&str),
+) -> io::Result<()> {
+    // OpenAI completes the callback in this temporary server's memory only.
+    let mut server = retry_connection(cancel, || Server::start(true))?;
+    authenticate(&mut server, account, cancel, Some(status))?;
+    Ok(())
 }
 
 pub fn switch(
@@ -798,7 +819,7 @@ pub fn switch(
     };
     cancel.check()?;
     status(tr(CHECKING_LIMITS[0], CHECKING_LIMITS[1]));
-    let check = server.check(plan);
+    let check = server.check(&account.key(), plan);
     let checked = check.limits.is_ok();
     save(check);
     drop(server);

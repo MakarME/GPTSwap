@@ -12,6 +12,8 @@ pub struct Account {
     pub thread: String,
     pub usage: Option<Usage>,
     pub subscription: crate::subscription::Subscription,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purchase: Option<crate::purchase::Purchase>,
 }
 
 impl Account {

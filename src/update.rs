@@ -155,7 +155,12 @@ fn read_command(command: &mut Command, limit: usize, failure: &'static str) -> i
     Ok(bytes)
 }
 
-fn fetch(url: &str, limit: usize, seconds: &str, error: &'static str) -> io::Result<Vec<u8>> {
+pub(crate) fn fetch(
+    url: &str,
+    limit: usize,
+    seconds: &str,
+    error: &'static str,
+) -> io::Result<Vec<u8>> {
     read_command(
         system_command("curl.exe")?.args([
             "-q",

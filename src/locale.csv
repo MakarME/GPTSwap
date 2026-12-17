@@ -4,10 +4,21 @@ stats,Statistics,Статистика
 stats_title,Statistics,Статистика
 stats_limits,Quota,Лимиты
 stats_plans,Subscriptions,Подписки
+stats_expenses,Expenses,Расходы
+expense_months,Purchases by month · USD,Покупки по месяцам · USD
+expense_mix,Spending by currency,Расходы по валютам
+expense_ledger,Purchase ledger,Журнал покупок
+expense_rates,Fetch missing rates,Загрузить недостающие курсы
+purchase_title,Account purchase,Покупка аккаунта
+purchase_amount,Price · optional,Цена · необязательно
+purchase_currency,Currency,Валюта
+purchase_date,Purchase date,Дата покупки
+purchase_usd,USD EQUIVALENT,ЭКВИВАЛЕНТ В USD
+purchase_retry,Retry rate,Повторить запрос курса
 stats_plan_timeline,Subscription timeline,Лента подписки
 stats_plan_accounts,Subscriptions by account,Подписки по аккаунтам
 plan_expected,End date shown by provider,Дата окончания на сайте
-plan_expected_hint,Optional · copy the end date from Billing. The status still follows the confirmed plan.,Необязательно · дата из раздела оплаты. Статус меняется по результатам проверки.
+plan_expected_hint,Optional fallback when ChatGPT Billing has no date.,Необязательная дата на случай если ChatGPT Billing её не вернул.
 stats_day,24 h,24 ч
 stats_week,7 days,7 дней
 stats_month,30 days,30 дней
@@ -21,6 +32,8 @@ stats_lowest,Lowest 5-hour balance,Минимум за 5 часов
 settings_tab,⚙  Settings,⚙  Настройки
 settings,Settings,Настройки
 check_all,Check all,Пингануть все
+verify_phone,Verify phone,Подтвердить телефон
+verify_phone_hint,Sign in for phone verification in a separate browser session,Войти для подтверждения номера в отдельном сеансе браузера
 add,Add,Добавить
 select_account,Select an account,Выберите аккаунт
 check,Check limits,Пингануть

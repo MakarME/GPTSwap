@@ -459,6 +459,7 @@ pub fn merge(target: &mut Vec<Account>, accounts: Vec<Account>) {
             if account.thread.is_empty() {
                 account.thread = std::mem::take(&mut old.thread);
             }
+            account.purchase = account.purchase.or_else(|| old.purchase.take());
             if old.usage.as_ref().map(|u| u.checked_at)
                 >= account.usage.as_ref().map(|u| u.checked_at)
             {
@@ -536,6 +537,7 @@ mod tests {
 
     #[test]
     fn dpapi_snapshot_recovers_after_invalid_primary() {
+        use crate::purchase::{Pair, Purchase, Quote};
         use crate::subscription::{Observation, Plan};
         let root = std::env::temp_dir().join(format!("gptswap-store-test-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -544,6 +546,18 @@ mod tests {
             password: "local test secret".to_owned(),
             ..Default::default()
         };
+        let date = "2026-12-16".parse().unwrap();
+        original.purchase = Some(Purchase {
+            amount: 2450,
+            pair: Pair {
+                currency: "EUR".into(),
+                purchase_day: date,
+            },
+            quote: Some(Quote {
+                rate: 1_072_200_000,
+                day: date,
+            }),
+        });
         original.subscription.expected_end = Some("2026-12-10".parse().unwrap());
         original.subscription.observe(Observation {
             plan: Plan::Plus,
@@ -557,12 +571,23 @@ mod tests {
             save(&root, &[original], true)?;
             assert!(!load(&root)?.1);
             fs::write(root.join("accounts.dat"), b"invalid")?;
-            let (accounts, recovered) = load(&root)?;
+            let (mut accounts, recovered) = load(&root)?;
             assert!(recovered);
             assert_eq!(accounts[0].password, "local test secret");
             let (paid, free) = accounts[0].subscription.last_loss().unwrap();
             assert_eq!((paid.last, free.first), (100, 200));
             assert_eq!(free.expected_end.unwrap().to_string(), "2026-12-10");
+            merge(
+                &mut accounts,
+                vec![Account {
+                    email: "example@example.test".into(),
+                    ..Default::default()
+                }],
+            );
+            assert_eq!(
+                accounts[0].purchase.as_ref().unwrap().usd_cents(),
+                Some(2627)
+            );
             Ok(())
         })();
         fs::remove_dir_all(root).unwrap();

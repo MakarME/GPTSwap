@@ -85,8 +85,12 @@ impl App {
         let activity = match self.job.as_ref().map(|job| job.kind) {
             Some(Job::Switch) => "switching",
             Some(Job::Ping) => "refreshing",
+            Some(Job::VerifyPhone) => "phone_verification",
             Some(Job::Background) => "background_check",
             None if matches!(self.queued, Some(Request::Ping(_))) => "refresh_queued",
+            None if matches!(self.queued, Some(Request::VerifyPhone(_))) => {
+                "phone_verification_queued"
+            }
             None if self.queued.is_some() => "switch_queued",
             None => "idle",
         };

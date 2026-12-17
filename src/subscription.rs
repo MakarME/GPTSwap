@@ -81,7 +81,7 @@ impl Plan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Date {
     year: u16,
     month: u16,
@@ -126,7 +126,78 @@ impl fmt::Display for Date {
 const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 
+fn utc_seconds(utc: &SYSTEMTIME) -> Option<u64> {
+    let mut ticks = FILETIME::default();
+    if unsafe { SystemTimeToFileTime(utc, &mut ticks) } == 0 {
+        return None;
+    }
+    let ticks = (u64::from(ticks.dwHighDateTime) << 32) | u64::from(ticks.dwLowDateTime);
+    Some(ticks.checked_sub(UNIX_EPOCH_TICKS)? / TICKS_PER_SECOND)
+}
+
+pub(super) fn billing_time(value: &str) -> Option<u64> {
+    let (date, clock) = value.split_once('T')?;
+    let date: Date = date.parse().ok()?;
+    let tz_start = clock.find(['Z', '+', '-'])?;
+    let (clock, tz) = clock.split_at(tz_start);
+    let clock = match clock.split_once('.') {
+        Some((clock, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            clock
+        }
+        Some(_) => return None,
+        None => clock,
+    };
+    let part = |value: &str| -> Option<u16> {
+        (value.len() == 2 && value.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| value.parse().ok())
+            .flatten()
+    };
+    let mut components = clock.split(':');
+    let time = SYSTEMTIME {
+        wYear: date.year,
+        wMonth: date.month,
+        wDay: date.day,
+        wHour: part(components.next()?)?,
+        wMinute: part(components.next()?)?,
+        wSecond: part(components.next()?)?,
+        ..SYSTEMTIME::default()
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    let seconds = utc_seconds(&time)?;
+    if tz == "Z" {
+        return Some(seconds);
+    }
+    let (hours, minutes) = tz.get(1..)?.split_once(':')?;
+    let (hours, minutes) = (u64::from(part(hours)?), u64::from(part(minutes)?));
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let offset = hours * 3600 + minutes * 60;
+    match tz.as_bytes()[0] {
+        b'+' => seconds.checked_sub(offset),
+        b'-' => seconds.checked_add(offset),
+        _ => None,
+    }
+}
+
 impl Date {
+    pub fn from_local_unix(stamp: u64) -> Option<Self> {
+        let local = local_system_time(stamp)?;
+        Some(Self {
+            year: local.wYear,
+            month: local.wMonth,
+            day: local.wDay,
+        })
+    }
+
+    pub fn month_index(self) -> u32 {
+        u32::from(self.year) * 12 + u32::from(self.month.saturating_sub(1))
+    }
+
     pub fn end_at(self) -> Option<u64> {
         let local = SYSTEMTIME {
             wYear: self.year,
@@ -138,26 +209,17 @@ impl Date {
             ..SYSTEMTIME::default()
         };
         let mut utc = SYSTEMTIME::default();
-        let mut ticks = FILETIME::default();
-        unsafe {
-            if TzSpecificLocalTimeToSystemTime(null(), &local, &mut utc) == 0
-                || SystemTimeToFileTime(&utc, &mut ticks) == 0
-            {
-                return None;
-            }
+        if unsafe { TzSpecificLocalTimeToSystemTime(null(), &local, &mut utc) } == 0 {
+            return None;
         }
-        let ticks = (u64::from(ticks.dwHighDateTime) << 32) | u64::from(ticks.dwLowDateTime);
-        Some((ticks.checked_sub(UNIX_EPOCH_TICKS)? / TICKS_PER_SECOND) + 1)
+        Some(utc_seconds(&utc)? + 1)
     }
 }
 
-pub fn local_time(stamp: u64) -> String {
-    let Some(ticks) = stamp
+fn local_system_time(stamp: u64) -> Option<SYSTEMTIME> {
+    let ticks = stamp
         .checked_mul(TICKS_PER_SECOND)
-        .and_then(|t| t.checked_add(UNIX_EPOCH_TICKS))
-    else {
-        return "—".into();
-    };
+        .and_then(|t| t.checked_add(UNIX_EPOCH_TICKS))?;
     let ticks = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -168,9 +230,16 @@ pub fn local_time(stamp: u64) -> String {
         if FileTimeToSystemTime(&ticks, &mut utc) == 0
             || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0
         {
-            return "—".into();
+            return None;
         }
     }
+    Some(local)
+}
+
+pub fn local_time(stamp: u64) -> String {
+    let Some(local) = local_system_time(stamp) else {
+        return "—".into();
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
@@ -183,22 +252,38 @@ pub struct Observation {
     pub at: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Billing {
+    pub until: u64,
+    pub renews: Option<bool>,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Period {
     pub plan: Plan,
     pub first: u64,
     pub last: u64,
     pub expected_end: Option<Date>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Subscription {
     pub expected_end: Option<Date>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
     pub periods: Vec<Period>,
 }
 
 impl Subscription {
+    pub fn end_at(&self) -> Option<u64> {
+        self.billing
+            .map(|billing| billing.until)
+            .or_else(|| self.expected_end.and_then(Date::end_at))
+    }
+
     pub fn current(&self) -> Option<Period> {
         self.periods.last().copied()
     }
@@ -228,9 +313,13 @@ impl Subscription {
                 return false;
             }
         }
-        let ended = self
-            .current()
-            .is_some_and(|last| last.plan.paid() && !plan.paid());
+        let previous = self.current();
+        let ended = previous.is_some_and(|last| last.plan.paid() && !plan.paid());
+        let previous_billing = if previous.is_some() || !plan.paid() {
+            self.billing.take()
+        } else {
+            None
+        };
         let expected_end = if ended {
             self.expected_end.take()
         } else {
@@ -241,22 +330,19 @@ impl Subscription {
             first: at,
             last: at,
             expected_end,
+            billing: if ended { previous_billing } else { None },
         });
         ended
     }
 
     pub fn is_past_date(&self) -> bool {
         self.current().is_some_and(|current| {
-            current.plan.paid()
-                && self
-                    .expected_end
-                    .and_then(Date::end_at)
-                    .is_some_and(|end| current.last >= end)
+            current.plan.paid() && self.end_at().is_some_and(|end| current.last >= end)
         })
     }
 
     pub fn next_check(&self) -> u64 {
-        let end = self.expected_end.and_then(Date::end_at);
+        let end = self.end_at();
         let Some(current) = self.current() else {
             return 0;
         };
@@ -323,5 +409,33 @@ mod tests {
         assert!("2026-02-29".parse::<Date>().is_err());
         assert!("2028-02-29".parse::<Date>().is_ok());
         assert!("2028-2-29".parse::<Date>().is_err());
+    }
+
+    #[test]
+    fn preserves_the_billing_date_in_the_ended_period() {
+        let billing = Billing {
+            until: 250,
+            renews: Some(false),
+        };
+        let mut sub = Subscription {
+            billing: Some(billing),
+            ..Default::default()
+        };
+        sub.observe(Observation {
+            plan: Plan::Plus,
+            at: 200,
+        });
+        assert_eq!(sub.next_check(), 250);
+        sub.observe(Observation {
+            plan: Plan::Plus,
+            at: 300,
+        });
+        assert!(sub.is_past_date());
+        assert!(sub.observe(Observation {
+            plan: Plan::Free,
+            at: 400
+        }));
+        assert_eq!(sub.billing, None);
+        assert_eq!(sub.last_loss().unwrap().1.billing, Some(billing));
     }
 }

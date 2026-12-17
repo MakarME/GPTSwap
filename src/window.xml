@@ -15,6 +15,7 @@
       <VBox Name="accountsPane" Slot.Fill="1" Slot.Padding="20,17,20,17" Spacing="12">
         <HBox Spacing="8">
           <Label Text="@accounts" FontSize="21" Slot.Fill="1" Slot.VAlign="Center"/>
+          <Button Text="@verify_phone" Tooltip="@verify_phone_hint" Name="verifyPhone" OnClicked="verify-phone"/>
           <Button Text="@check_all" Name="pingAll" OnClicked="ping-all"/>
           <Button Text="@add" Name="add" OnClicked="add"/>
         </HBox>
@@ -38,6 +39,7 @@
         <HBox Spacing="7">
           <Button Name="statsLimitsTab" Text="@stats_limits" OnClicked="stats-limits"/>
           <Button Name="statsPlansTab" Text="@stats_plans" OnClicked="stats-plans"/>
+          <Button Name="statsExpensesTab" Text="@stats_expenses" OnClicked="stats-expenses"/>
           <Label Slot.Fill="1"/>
           <HBox Name="statsPeriods" Spacing="7">
             <Button Name="statsDay" Text="@stats_day" OnClicked="stats-day"/>
@@ -99,6 +101,35 @@
             </Border>
           </VBox>
         </ScrollBox>
+        <ScrollBox Name="expenseStatsBody" Slot.Fill="1">
+          <VBox Spacing="10">
+            <Custom Name="expenseSummary" Height="83" AccessibleName="@stats_expenses"/>
+            <HBox Spacing="10">
+              <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,9" Slot.Fill="1.65">
+                <VBox Spacing="4">
+                  <Label Text="@expense_months" FontSize="16"/>
+                  <Custom Name="expenseChart" Height="136" AccessibleName="@expense_months"/>
+                </VBox>
+              </Border>
+              <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,9" Slot.Fill="1">
+                <VBox Spacing="4">
+                  <Label Text="@expense_mix" FontSize="16"/>
+                  <Custom Name="expenseMix" Height="136" AccessibleName="@expense_mix"/>
+                </VBox>
+              </Border>
+            </HBox>
+            <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,10">
+              <VBox Spacing="5">
+                <HBox Spacing="8">
+                  <Label Text="@expense_ledger" FontSize="16" Slot.Fill="1" Slot.VAlign="Center"/>
+                  <Button Name="expenseRates" Text="@expense_rates" OnClicked="expense-rates"/>
+                </HBox>
+                <Label Name="expenseNote" TextColor="#A4B5AA" FontSize="11" Wrap="true"/>
+                <Custom Name="expenseRows" Height="70" AccessibleName="@expense_ledger"/>
+              </VBox>
+            </Border>
+          </VBox>
+        </ScrollBox>
       </VBox>
       <VBox Name="editor" Slot.Fill="1" Slot.Padding="20,18,20,20" Spacing="11">
         <Label Name="editTitle" Text="@account" FontSize="22"/>
@@ -111,6 +142,35 @@
           <Label Text="@plan_expected" Slot.VAlign="Center"/>
           <TextInput Name="expectedPlanEnd" Width="136" Placeholder="YYYY-MM-DD" AccessibleName="@plan_expected" Tooltip="@plan_expected_hint"/>
         </HBox>
+        <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,10">
+          <VBox Spacing="7">
+            <Label Text="@purchase_title" FontSize="16"/>
+            <HBox Spacing="9">
+              <VBox Spacing="4" Slot.Fill="1">
+                <Label Text="@purchase_amount" FontSize="12"/>
+                <TextInput Name="purchaseAmount" Placeholder="0.00" AccessibleName="@purchase_amount" OnChanged="purchase-change"/>
+              </VBox>
+              <VBox Spacing="4" Width="85">
+                <Label Text="@purchase_currency" FontSize="12"/>
+                <ComboBox Name="purchaseCurrency" Searchable="true" AccessibleName="@purchase_currency" OnChanged="purchase-change"/>
+              </VBox>
+              <VBox Spacing="4" Width="124">
+                <Label Text="@purchase_date" FontSize="12"/>
+                <TextInput Name="purchaseDate" Placeholder="YYYY-MM-DD" AccessibleName="@purchase_date" OnChanged="purchase-change"/>
+              </VBox>
+              <Border Background="#17352B" CornerRadius="8" Width="180" Padding="8,2">
+                <VBox Spacing="0">
+                  <Label Text="@purchase_usd" FontSize="10"/>
+                  <Label Name="purchaseUsd" FontSize="19"/>
+                </VBox>
+              </Border>
+            </HBox>
+            <HBox Spacing="8">
+              <Label Name="purchaseHint" FontSize="11" TextColor="#A4B5AA" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+              <Button Name="purchaseRetry" Text="@purchase_retry" OnClicked="purchase-retry"/>
+            </HBox>
+          </VBox>
+        </Border>
         <Label Name="editStatus" TextColor="#E88983" Slot.Fill="1"/>
         <HBox Spacing="8"><Label Slot.Fill="1"/><Button Text="@back" OnClicked="accounts"/><Button Text="@save" Style="Primary" OnClicked="save"/></HBox>
       </VBox>

@@ -12,6 +12,10 @@ use std::{cell::RefCell, ffi::c_void, io, path::Path, ptr::null_mut};
 #[path = "ui_subscriptions.rs"]
 mod subscriptions;
 use subscriptions::Panel as PlanPanel;
+#[path = "ui_expenses.rs"]
+mod expenses;
+use expenses::ExpensePanel;
+pub(super) use expenses::PurchaseFx;
 
 const FIVE: Color = (0.37, 0.90, 0.62);
 const WEEK: Color = (0.50, 0.74, 1.0);
@@ -105,9 +109,17 @@ pub(super) struct Stats {
     account_choices: Vec<(String, String)>,
     view: Box<RefCell<Dashboard>>,
     plan_view: Box<RefCell<PlanPanel>>,
-    show_plans: bool,
+    expense_view: Box<RefCell<ExpensePanel>>,
+    page: StatsView,
     refresh: bool,
     last_minute: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatsView {
+    Limits,
+    Plans,
+    Expenses,
 }
 
 #[derive(Default)]
@@ -166,7 +178,8 @@ impl Stats {
             account_choices: Vec::new(),
             view: Box::default(),
             plan_view: Box::default(),
-            show_plans: false,
+            expense_view: Box::default(),
+            page: StatsView::Limits,
             refresh: true,
             last_minute: None,
         }
@@ -190,8 +203,45 @@ impl Stats {
 }
 
 impl App {
+    pub(super) fn stats_view_changed(&mut self, view: StatsView) {
+        self.stats.page = view;
+        self.stats.invalidate();
+        for (page, button, body) in [
+            (StatsView::Limits, "statsLimitsTab", "quotaStatsBody"),
+            (StatsView::Plans, "statsPlansTab", "planStatsBody"),
+            (StatsView::Expenses, "statsExpensesTab", "expenseStatsBody"),
+        ] {
+            let active = view == page;
+            unsafe {
+                Rbutton_set_style(
+                    self.widget(button),
+                    if active {
+                        R_BUTTON_PRIMARY
+                    } else {
+                        R_BUTTON_DEFAULT
+                    },
+                );
+                Rwidget_set_visibility(
+                    self.widget(body),
+                    if active { R_VISIBLE } else { R_COLLAPSED },
+                );
+            }
+        }
+        unsafe {
+            Rwidget_set_visibility(
+                self.widget("statsPeriods"),
+                if view == StatsView::Limits {
+                    R_VISIBLE
+                } else {
+                    R_COLLAPSED
+                },
+            )
+        };
+    }
+
     pub(super) fn bind_stats(&self) {
         self.bind_subscription_stats();
+        self.bind_expense_stats();
         let state = std::ptr::from_ref(self.stats.view.as_ref())
             .cast_mut()
             .cast::<c_void>();
@@ -238,7 +288,7 @@ impl App {
 
     pub(super) fn show_stats(&mut self) {
         self.stats.refresh = true;
-        self.stats_view_changed(self.stats.show_plans);
+        self.stats_view_changed(self.stats.page);
         let mut choices: Vec<_> = self
             .accounts
             .iter()
@@ -281,9 +331,10 @@ impl App {
                     .is_none_or(|key| *key == a.key())
             })
             .collect();
-        if self.stats.show_plans {
-            self.render_subscription_stats(&accounts, now);
-            return;
+        match self.stats.page {
+            StatsView::Plans => return self.render_subscription_stats(&accounts, now),
+            StatsView::Expenses => return self.render_expense_stats(&accounts, now),
+            StatsView::Limits => {}
         }
         let used = self.checked("statsUsed");
         let mut dash = Dashboard::build(&accounts, self.active.as_deref(), &self.stats, now);
@@ -306,13 +357,13 @@ impl App {
             .min();
         let note = if dash.average {
             tr(
-                "Average of checked accounts in each interval · gaps mean no data",
-                "Среднее по проверенным аккаунтам за интервал · пробелы означают отсутствие данных",
+                "Average of checked accounts · dashed lines mark gaps in measurements",
+                "Среднее по проверенным аккаунтам · пунктир там, где нет замеров",
             )
         } else {
             tr(
-                "Latest check in each interval · gaps mean no data",
-                "Последняя проверка за интервал · пробелы означают отсутствие данных",
+                "Latest check per interval · dashed lines mark gaps in measurements",
+                "Последняя проверка за интервал · пунктир там, где нет замеров",
             )
         };
         let metric = if used {
@@ -499,6 +550,19 @@ impl Draw {
         unsafe { Rdraw_line(self.0, x, y, xx, yy, thickness, r, g, b, a) };
     }
 
+    fn quota_gap(&self, from: [f32; 2], to: [f32; 2], color: Color) {
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        let length = dx.hypot(dy);
+        let count = ((length / 10.0).round() as usize).clamp(2, 160);
+        let point = |at| [from[0] + dx * at, from[1] + dy * at];
+        for dash in 0..count {
+            let start = (dash as f32 + 0.24) / count as f32;
+            let end = (dash as f32 + 0.76) / count as f32;
+            self.line(point(start), point(end), 1.5, color, 0.65);
+        }
+    }
+
     fn dot(&self, [x, y]: [f32; 2], radius: f32, (r, g, b): Color, a: f32) {
         unsafe { Rdraw_circle(self.0, x, y, radius, r, g, b, a) };
     }
@@ -539,17 +603,21 @@ fn paint_cards(draw: &Draw, w: f32, h: f32, cards: &[Card; 3], colors: [Color; 3
         );
         draw.rect([x + 13.0, 14.0], [5.0, 5.0], 2.0, color, 1.0);
         draw.text(x + 25.0, 9.0, 12.0, card.title, MUTED);
-        let font_size = if card.value.chars().count() > 16 {
+        let font_size = if card.value.chars().count() > 13 {
             17.0
         } else {
             26.0
         };
-        draw.clip(x + 13.0, 25.0, width - 63.0, 30.0, || {
+        let text_width = width - if card.fraction.is_some() { 63.0 } else { 26.0 };
+        draw.clip(x + 13.0, 25.0, text_width, 30.0, || {
             draw.text(x + 13.0, 25.0, font_size, &card.value, WHITE);
         });
-        draw.clip(x + 13.0, 55.0, width - 57.0, 22.0, || {
+        draw.clip(x + 13.0, 55.0, text_width, 22.0, || {
             draw.text(x + 13.0, 58.0, 11.0, &card.detail, MUTED)
         });
+        let Some(fraction) = card.fraction else {
+            continue;
+        };
         let center = [x + width - 29.0, h * 0.5];
         let ring = |i: usize| {
             let angle = i as f32 / 48.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
@@ -560,7 +628,7 @@ fn paint_cards(draw: &Draw, w: f32, h: f32, cards: &[Card; 3], colors: [Color; 3
         };
         draw.dot(center, 18.0, TRACK, 1.0);
         draw.dot(center, 14.0, (0.057, 0.095, 0.075), 1.0);
-        let fill = (card.fraction.unwrap_or(0.0) * 48.0).round() as usize;
+        let fill = (fraction * 48.0).round() as usize;
         for segment in 0..fill {
             draw.line(ring(segment), ring(segment + 1), 3.5, color, 1.0);
         }
@@ -600,22 +668,29 @@ unsafe extern "C" fn plot(_: Rid, painter: *mut RPainter, w: f32, h: f32, data: 
     }
     let mut any = false;
     for (series, color) in [FIVE, WEEK].into_iter().enumerate() {
-        let mut prev: Option<[f32; 2]> = None;
+        let mut prev: Option<(usize, [f32; 2])> = None;
         for (i, bucket) in state.points.iter().enumerate() {
             if let Some((value, _)) = bucket[series] {
                 any = true;
                 let next = [x(i), y(value)];
-                if let Some([px, py]) = prev {
-                    let (r, g, b) = color;
-                    unsafe {
-                        Rdraw_triangle(
-                            painter, px, py, next[0], next[1], next[0], bottom, r, g, b, 0.07,
-                        );
-                        Rdraw_triangle(painter, px, py, next[0], bottom, px, bottom, r, g, b, 0.07);
+                let adjacent = prev.is_some_and(|(previous, _)| previous + 1 == i);
+                if let Some((_, [px, py])) = prev {
+                    if adjacent {
+                        let (r, g, b) = color;
+                        unsafe {
+                            Rdraw_triangle(
+                                painter, px, py, next[0], next[1], next[0], bottom, r, g, b, 0.07,
+                            );
+                            Rdraw_triangle(
+                                painter, px, py, next[0], bottom, px, bottom, r, g, b, 0.07,
+                            );
+                        }
+                        draw.line([px, py], next, 2.0, color, 0.92);
+                    } else {
+                        draw.quota_gap([px, py], next, color);
                     }
-                    draw.line([px, py], next, 2.0, color, 0.92);
                 }
-                if prev.is_none()
+                if !adjacent
                     || state
                         .points
                         .get(i + 1)
@@ -623,9 +698,7 @@ unsafe extern "C" fn plot(_: Rid, painter: *mut RPainter, w: f32, h: f32, data: 
                 {
                     draw.dot(next, 2.8, color, 1.0);
                 }
-                prev = Some(next);
-            } else {
-                prev = None;
+                prev = Some((i, next));
             }
         }
     }
@@ -680,7 +753,7 @@ unsafe extern "C" fn plot(_: Rid, painter: *mut RPainter, w: f32, h: f32, data: 
         draw.text(pane + 8.0, 17.0, 10.0, &when, MUTED);
         for (index, (value, color)) in values.into_iter().zip([FIVE, WEEK]).enumerate() {
             let detail = value.map_or_else(
-                || "—".into(),
+                || tr("No measurement", "Нет замера").into(),
                 |(v, n)| {
                     if state.average {
                         local_format!("{v}%  ·  {n} checked", "{v}%  ·  проверено {n}")

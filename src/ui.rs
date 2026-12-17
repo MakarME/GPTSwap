@@ -6,6 +6,7 @@ use crate::{
     mcp_pipe,
     model::{self, Account, Usage},
     native,
+    purchase::{Pair, Quote},
     session::{self, AccountCheck, Cancellation},
     store::{self, Preferences},
     subscription::Date,
@@ -38,7 +39,7 @@ mod settings;
 #[path = "ui_stats.rs"]
 mod statistics;
 use settings::UpdateState;
-use statistics::{Range as StatsRange, Stats};
+use statistics::{Range as StatsRange, Stats, StatsView};
 
 const MAIN_XML: &str = include_str!("window.xml");
 const LIQUID_INTERVAL: f64 = 1.0 / 30.0;
@@ -74,7 +75,10 @@ enum Action {
     Stats,
     StatsAccount,
     StatsMetric,
-    StatsPlans(bool),
+    StatsView(StatsView),
+    PurchaseChanged,
+    PurchaseRateRetry,
+    ExpenseRates,
     StatsRange(StatsRange),
     Settings,
     TraySetting,
@@ -105,6 +109,7 @@ enum Action {
     ForceSwitch,
     ReleaseMcpLease,
     Ping(bool),
+    VerifyPhone,
     Cancel,
 }
 
@@ -150,6 +155,7 @@ enum Request {
         force: bool,
     },
     Ping(Vec<String>),
+    VerifyPhone(String),
 }
 
 impl Request {
@@ -176,6 +182,8 @@ enum Event {
     Switched(String, bool, io::Result<session::SwitchOutcome>),
     PingResult(String, io::Result<AccountCheck>),
     PingFinished(String),
+    PhoneVerificationFinished(io::Result<()>),
+    PurchaseRate(Pair, Option<Quote>),
     Mcp(Value, mpsc::SyncSender<Value>, Instant),
     UpdateChecked(io::Result<Option<update::Release>>),
     UpdateReady(update::Release, io::Result<update::Staged>),
@@ -186,6 +194,7 @@ enum Job {
     Background,
     Switch,
     Ping,
+    VerifyPhone,
 }
 
 struct Running {
@@ -214,6 +223,7 @@ struct App {
     dir: PathBuf,
     accounts: Vec<Account>,
     stats: Stats,
+    purchase_fx: statistics::PurchaseFx,
     active: Option<String>,
     selection: Option<String>,
     order: Vec<String>,
@@ -395,8 +405,12 @@ pub fn run(
         ("stats", || Action::Stats),
         ("stats-account", || Action::StatsAccount),
         ("stats-metric", || Action::StatsMetric),
-        ("stats-limits", || Action::StatsPlans(false)),
-        ("stats-plans", || Action::StatsPlans(true)),
+        ("stats-limits", || Action::StatsView(StatsView::Limits)),
+        ("stats-plans", || Action::StatsView(StatsView::Plans)),
+        ("stats-expenses", || Action::StatsView(StatsView::Expenses)),
+        ("purchase-change", || Action::PurchaseChanged),
+        ("purchase-retry", || Action::PurchaseRateRetry),
+        ("expense-rates", || Action::ExpenseRates),
         ("stats-day", || Action::StatsRange(StatsRange::Day)),
         ("stats-week", || Action::StatsRange(StatsRange::Week)),
         ("stats-month", || Action::StatsRange(StatsRange::Month)),
@@ -427,6 +441,7 @@ pub fn run(
         ("switch", || Action::Switch),
         ("ping", || Action::Ping(false)),
         ("ping-all", || Action::Ping(true)),
+        ("verify-phone", || Action::VerifyPhone),
         ("cancel", || Action::Cancel),
     ] {
         let tx = tx.clone();
@@ -473,6 +488,7 @@ pub fn run(
         root,
         table,
         stats: Stats::load(&dir, &accounts, model::now()),
+        purchase_fx: statistics::PurchaseFx::default(),
         dir,
         accounts,
         active: None,
@@ -1038,7 +1054,14 @@ impl App {
 
     fn pane(&mut self, pane: Pane) {
         if self.pane == Pane::Editor && pane != Pane::Editor {
-            for field in ["email", "password", "secret", "expectedPlanEnd"] {
+            for field in [
+                "email",
+                "password",
+                "secret",
+                "expectedPlanEnd",
+                "purchaseAmount",
+                "purchaseDate",
+            ] {
                 self.set_field(field, "");
             }
         }
@@ -1222,6 +1245,7 @@ impl App {
         self.enabled("switch", !busy && !reserved && !self.order.is_empty());
         self.enabled("ping", !busy && self.selection.is_some());
         self.enabled("pingAll", !busy && !self.accounts.is_empty());
+        self.enabled("verifyPhone", !busy && self.selection.is_some());
         self.enabled("edit", !busy && !reserved && !self.order.is_empty());
         let cancellable = self.queued.is_some()
             || self
@@ -1620,6 +1644,16 @@ impl App {
                         run_ping(&accounts, &keys, &cancel, &tx)
                     });
                 }
+                Request::VerifyPhone(key) => {
+                    if let Some(account) = self.accounts.iter().find(|a| a.key() == key).cloned() {
+                        self.start(Job::VerifyPhone, move |cancel, tx| {
+                            let result = session::verify_phone(&account, &cancel, &|message| {
+                                post(&tx, Event::Progress(message.to_owned()));
+                            });
+                            post(&tx, Event::PhoneVerificationFinished(result));
+                        });
+                    }
+                }
             }
             return;
         }
@@ -1687,6 +1721,16 @@ impl App {
                 }
             }
         }
+        if let Some(billing) = check.billing.filter(|_| {
+            account
+                .subscription
+                .current()
+                .is_none_or(|period| period.plan.paid())
+        }) && account.subscription.billing != Some(billing)
+        {
+            account.subscription.billing = Some(billing);
+            changed = true;
+        }
         let mut recovered = false;
         if let Ok(usage) = &mut check.limits {
             self.stats.observe(&self.dir, key, usage);
@@ -1746,8 +1790,10 @@ impl App {
     fn event(&mut self, event: Event) {
         match event {
             Event::Action(action) => self.action(action),
+            Event::PurchaseRate(pair, rate) => self.purchase_rate_received(pair, rate),
             Event::Progress(message) => {
-                if let Some(lease) = self.lease.as_mut()
+                if self.job.as_ref().is_some_and(|job| job.kind == Job::Switch)
+                    && let Some(lease) = self.lease.as_mut()
                     && matches!(
                         lease.state,
                         LeaseState::Switching | LeaseState::Verification
@@ -1795,6 +1841,16 @@ impl App {
                 self.refresh_finished_at = Some(model::now());
                 self.next_active = Instant::now() + Duration::from_secs(60);
                 self.status(&message);
+            }
+            Event::PhoneVerificationFinished(result) => {
+                self.finish();
+                match result {
+                    Ok(()) => self.status(tr(
+                        "Verification sign-in complete.",
+                        "Вход для проверки телефона завершён.",
+                    )),
+                    Err(error) => self.status(&error.to_string()),
+                }
             }
             Event::Active(result) => {
                 self.finish();
@@ -2002,7 +2058,10 @@ impl App {
             Action::Stats => self.pane(Pane::Stats),
             Action::StatsAccount => self.stats_account_changed(),
             Action::StatsMetric => self.stats_metric_changed(),
-            Action::StatsPlans(plans) => self.stats_view_changed(plans),
+            Action::StatsView(view) => self.stats_view_changed(view),
+            Action::PurchaseChanged => self.render_purchase_editor(false),
+            Action::PurchaseRateRetry => self.render_purchase_editor(true),
+            Action::ExpenseRates => self.fill_expense_rates(),
             Action::StatsRange(range) => self.stats_range_changed(range),
             Action::Settings => {
                 self.pane(Pane::Settings);
@@ -2218,6 +2277,19 @@ impl App {
                     );
                 }
             }
+            Action::VerifyPhone => {
+                if !self.interactive()
+                    && let Some(key) = self.selected_key()
+                {
+                    self.enqueue(
+                        Request::VerifyPhone(key),
+                        tr(
+                            "Signing in for phone verification…",
+                            "Вхожу для проверки телефона…",
+                        ),
+                    );
+                }
+            }
             Action::Cancel => {
                 if self.auto_switch.running
                     || matches!(
@@ -2273,6 +2345,7 @@ impl App {
             },
         );
         self.label("editStatus", "");
+        self.init_purchase_editor(account.purchase.as_ref());
         self.set_field(
             "expectedPlanEnd",
             &account
@@ -2290,6 +2363,13 @@ impl App {
     }
 
     fn save_editor(&mut self) {
+        let purchase = match self.purchase_from_editor() {
+            Ok(purchase) => purchase,
+            Err(error) => {
+                self.label("editStatus", error);
+                return;
+            }
+        };
         let field = self.field("expectedPlanEnd");
         let expected = match (!field.trim().is_empty())
             .then(|| field.trim().parse::<Date>())
@@ -2305,6 +2385,7 @@ impl App {
             email: self.field("email"),
             password: self.field("password"),
             secret: self.field("secret"),
+            purchase,
             ..Account::default()
         };
         let result = store::validate(account).and_then(|mut account| {
@@ -2498,6 +2579,7 @@ mod tests {
                 } else {
                     Ok(AccountCheck {
                         subscription: None,
+                        billing: None,
                         limits: Ok(Usage::default()),
                     })
                 }
@@ -2530,6 +2612,7 @@ mod tests {
             |_, _| {
                 Ok(AccountCheck {
                     subscription: None,
+                    billing: None,
                     limits: Ok(Usage::default()),
                 })
             },
