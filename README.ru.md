@@ -14,11 +14,13 @@
 
 Распакуйте архив и откройте `GPTSwap.exe`. Нужны Windows x64, ChatGPT Desktop, Codex CLI, Edge и драйвер Vulkan. Язык и обновления доступны в настройках.
 
-![Список аккаунтов](docs/screenshots/accounts.jpg)
+![Список аккаунтов](docs/screenshots/accounts.png)
 ![Статистика лимитов](docs/screenshots/statistics.png)
 ![Обзор подписок](docs/screenshots/subscriptions.png)
 ![Лента подписки](docs/screenshots/subscription-timeline.png)
-![Настройки](docs/screenshots/settings.jpg)
+![Статистика расходов](docs/screenshots/expenses.png)
+![Цена покупки аккаунта](docs/screenshots/purchase-price.png)
+![Настройки](docs/screenshots/settings.png)
 
 В корне репозитория запустите `cargo build --release`. Готовый файл будет в `target\release\gptswap.exe`. При первом запуске Cargo соберёт [Raven](https://github.com/oscar-soirey/Raven). Нужны Rust, Git, CMake и Visual Studio 2022 Build Tools с Windows SDK.
 

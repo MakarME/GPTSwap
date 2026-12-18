@@ -14,11 +14,13 @@ Switch ChatGPT Desktop accounts on Windows.
 
 Unzip the release and open `GPTSwap.exe`. Requires Windows x64, ChatGPT Desktop, Codex CLI, Edge, and a Vulkan driver. Change the language or install updates in Settings.
 
-![Account list](docs/screenshots/accounts.jpg)
+![Account list](docs/screenshots/accounts.png)
 ![Quota statistics](docs/screenshots/statistics.png)
 ![Subscription overview](docs/screenshots/subscriptions.png)
 ![Subscription timeline](docs/screenshots/subscription-timeline.png)
-![Settings](docs/screenshots/settings.jpg)
+![Expense statistics](docs/screenshots/expenses.png)
+![Account purchase price](docs/screenshots/purchase-price.png)
+![Settings](docs/screenshots/settings.png)
 
 Run `cargo build --release` from the repo root. The result is `target\release\gptswap.exe`. Cargo builds [Raven](https://github.com/oscar-soirey/Raven) on the first run. Requires Rust, Git, CMake, and Visual Studio 2022 Build Tools with the Windows SDK.
 
