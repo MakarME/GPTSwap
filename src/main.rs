@@ -12,6 +12,8 @@ mod session;
 mod store;
 mod subscription;
 mod task_resume;
+mod token_pricing;
+mod token_usage;
 mod ui;
 mod update;
 mod update_install;

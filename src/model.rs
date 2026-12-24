@@ -18,6 +18,8 @@ pub struct Account {
     pub disabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purchase: Option<crate::purchase::Purchase>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codex_usage_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

@@ -198,7 +198,7 @@ fn read_tasks(root: &Path, quota_since: Option<u64>) -> io::Result<Vec<Task>> {
     Ok(tasks)
 }
 
-fn home() -> io::Result<PathBuf> {
+pub(crate) fn home() -> io::Result<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(|path| PathBuf::from(path).join(".codex")))

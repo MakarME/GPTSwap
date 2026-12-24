@@ -1,6 +1,6 @@
 [package]
 name = "gptswap"
-version = "1.4.4"
+version = "1.4.5"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/MakarME/GPTSwap"
@@ -8,7 +8,7 @@ repository = "https://github.com/MakarME/GPTSwap"
 [dependencies]
 raven = { package = "gptswap-raven", path = "native/raven" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

@@ -9,6 +9,7 @@
 - Тарифы, наблюдаемый срок подписки и переходы на Free.
 - Отключение аккаунтов для свапа, проверок лимитов и MCP. Деактивированные аккаунты отмечаются отдельно.
 - Цены покупки аккаунтов в разных валютах и статистика расходов в долларах.
+- Токены из локальной истории Codex по моделям и effort. Сравнение [стоимости API](https://developers.openai.com/api/docs/pricing) и цены покупки аккаунтов.
 - Подтверждение телефона в браузере с сохранением текущего аккаунта Desktop.
 - Смена аккаунта из трея или при низком лимите. Продолжение задач Codex после смены.
 - Импорт CSV и зашифрованные копии.
@@ -20,6 +21,8 @@
 ![Обзор подписок](docs/screenshots/subscriptions.png)
 ![Лента подписки](docs/screenshots/subscription-timeline.png)
 ![Статистика расходов](docs/screenshots/expenses.png)
+![Статистика токенов](docs/screenshots/tokens-overview.png)
+![Токены отдельного аккаунта](docs/screenshots/tokens-account.png)
 ![Цена покупки аккаунта](docs/screenshots/purchase-price.png)
 ![Настройки](docs/screenshots/settings.png)
 

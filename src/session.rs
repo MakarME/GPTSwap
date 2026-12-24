@@ -474,19 +474,19 @@ impl Server {
                     ))
                 })
             });
-        let billing = if !limits.as_ref().is_err_and(is_account_deactivated)
-            && plan != Some(Plan::Free)
-            && billing::due(key)
-        {
+        let auth = if !limits.as_ref().is_err_and(is_account_deactivated) && billing::due(key) {
             self.call(
                 "getAuthStatus",
                 json!({"includeToken": true, "refreshToken": false}),
             )
             .ok()
-            .and_then(|auth| billing::read(&auth, plan))
         } else {
             None
         };
+        let usage_id = auth.as_ref().and_then(billing::usage_id);
+        let billing = auth
+            .filter(|_| plan != Some(Plan::Free))
+            .and_then(|auth| billing::read(&auth, plan));
         AccountCheck {
             fresh_login,
             subscription: plan.map(|plan| Observation {
@@ -495,6 +495,7 @@ impl Server {
             }),
             limits,
             billing,
+            usage_id,
         }
     }
 }
@@ -509,6 +510,7 @@ pub struct AccountCheck {
     pub subscription: Option<Observation>,
     pub limits: io::Result<Usage>,
     pub billing: Option<Billing>,
+    pub usage_id: Option<String>,
 }
 impl Drop for Server {
     fn drop(&mut self) {

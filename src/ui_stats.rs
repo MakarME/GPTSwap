@@ -16,6 +16,9 @@ use subscriptions::Panel as PlanPanel;
 mod expenses;
 use expenses::ExpensePanel;
 pub(super) use expenses::PurchaseFx;
+#[path = "ui_tokens.rs"]
+mod tokens;
+use tokens::TokenPanel;
 
 const FIVE: Color = (0.37, 0.90, 0.62);
 const WEEK: Color = (0.50, 0.74, 1.0);
@@ -110,6 +113,7 @@ pub(super) struct Stats {
     view: Box<RefCell<Dashboard>>,
     plan_view: Box<RefCell<PlanPanel>>,
     expense_view: Box<RefCell<ExpensePanel>>,
+    pub(super) token_view: Box<RefCell<TokenPanel>>,
     page: StatsView,
     refresh: bool,
     last_minute: Option<u64>,
@@ -120,6 +124,7 @@ pub(super) enum StatsView {
     Limits,
     Plans,
     Expenses,
+    Tokens,
 }
 
 #[derive(Default)]
@@ -179,6 +184,7 @@ impl Stats {
             view: Box::default(),
             plan_view: Box::default(),
             expense_view: Box::default(),
+            token_view: Box::default(),
             page: StatsView::Limits,
             refresh: true,
             last_minute: None,
@@ -210,6 +216,7 @@ impl App {
             (StatsView::Limits, "statsLimitsTab", "quotaStatsBody"),
             (StatsView::Plans, "statsPlansTab", "planStatsBody"),
             (StatsView::Expenses, "statsExpensesTab", "expenseStatsBody"),
+            (StatsView::Tokens, "statsTokensTab", "tokenStatsBody"),
         ] {
             let active = view == page;
             unsafe {
@@ -237,11 +244,15 @@ impl App {
                 },
             )
         };
+        if view == StatsView::Tokens {
+            self.request_token_scan(false);
+        }
     }
 
     pub(super) fn bind_stats(&self) {
         self.bind_subscription_stats();
         self.bind_expense_stats();
+        self.bind_token_stats();
         let state = std::ptr::from_ref(self.stats.view.as_ref())
             .cast_mut()
             .cast::<c_void>();
@@ -316,6 +327,9 @@ impl App {
     }
 
     pub(super) fn render_stats(&mut self, now: u64) {
+        if self.stats.page == StatsView::Tokens {
+            self.request_token_scan(false);
+        }
         if !self.stats.refresh && self.stats.last_minute == Some(now / 60) {
             return;
         }
@@ -334,6 +348,7 @@ impl App {
         match self.stats.page {
             StatsView::Plans => return self.render_subscription_stats(&accounts, now),
             StatsView::Expenses => return self.render_expense_stats(&accounts, now),
+            StatsView::Tokens => return self.render_token_stats(&accounts),
             StatsView::Limits => {}
         }
         let used = self.checked("statsUsed");

@@ -460,6 +460,9 @@ pub fn merge(target: &mut Vec<Account>, accounts: Vec<Account>) {
                 account.thread = std::mem::take(&mut old.thread);
             }
             account.purchase = account.purchase.or_else(|| old.purchase.take());
+            account.codex_usage_ids.append(&mut old.codex_usage_ids);
+            account.codex_usage_ids.sort_unstable();
+            account.codex_usage_ids.dedup();
             account.disabled = account.disabled.or(old.disabled);
             if old.access.map(|status| status.at) >= account.access.map(|status| status.at) {
                 account.access = old.access;

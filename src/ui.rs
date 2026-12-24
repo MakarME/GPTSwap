@@ -81,6 +81,7 @@ enum Action {
     PurchaseChanged,
     PurchaseRateRetry,
     ExpenseRates,
+    TokenRefresh,
     StatsRange(StatsRange),
     Settings,
     TraySetting,
@@ -188,6 +189,7 @@ enum Event {
     PingFinished(String),
     PhoneVerificationFinished(String, io::Result<()>),
     PurchaseRate(Pair, Option<Quote>),
+    TokenScan(crate::token_usage::Snapshot),
     Mcp(Value, mpsc::SyncSender<Value>, Instant),
     UpdateChecked(io::Result<Option<update::Release>>),
     UpdateReady(update::Release, io::Result<update::Staged>),
@@ -412,6 +414,8 @@ pub fn run(
         ("stats-limits", || Action::StatsView(StatsView::Limits)),
         ("stats-plans", || Action::StatsView(StatsView::Plans)),
         ("stats-expenses", || Action::StatsView(StatsView::Expenses)),
+        ("stats-tokens", || Action::StatsView(StatsView::Tokens)),
+        ("token-refresh", || Action::TokenRefresh),
         ("purchase-change", || Action::PurchaseChanged),
         ("purchase-retry", || Action::PurchaseRateRetry),
         ("expense-rates", || Action::ExpenseRates),
@@ -1815,6 +1819,12 @@ impl App {
             .map_or_else(|_| model::now(), |usage| usage.checked_at);
         let mut changed = (check.fresh_login || check.limits.is_ok())
             && account.observe_access(false, checked_at);
+        if let Some(id) = check.usage_id
+            && !account.codex_usage_ids.contains(&id)
+        {
+            account.codex_usage_ids.push(id);
+            changed = true;
+        }
         if changed {
             self.retries.remove(key);
             self.plan_retries.remove(key);
@@ -1914,6 +1924,7 @@ impl App {
         match event {
             Event::Action(action) => self.action(action),
             Event::PurchaseRate(pair, rate) => self.purchase_rate_received(pair, rate),
+            Event::TokenScan(snapshot) => self.token_scan_received(snapshot),
             Event::Progress(message) => {
                 if self.job.as_ref().is_some_and(|job| job.kind == Job::Switch)
                     && let Some(lease) = self.lease.as_mut()
@@ -2220,6 +2231,7 @@ impl App {
             Action::PurchaseChanged => self.render_purchase_editor(false),
             Action::PurchaseRateRetry => self.render_purchase_editor(true),
             Action::ExpenseRates => self.fill_expense_rates(),
+            Action::TokenRefresh => self.request_token_scan(true),
             Action::StatsRange(range) => self.stats_range_changed(range),
             Action::Settings => {
                 self.pane(Pane::Settings);
@@ -2654,6 +2666,7 @@ impl App {
                     account.usage = old.usage.take();
                     account.access = old.access;
                     account.disabled = old.disabled;
+                    account.codex_usage_ids = std::mem::take(&mut old.codex_usage_ids);
                     account.subscription = std::mem::take(&mut old.subscription);
                 }
                 account.subscription.expected_end = expected;
@@ -2828,6 +2841,7 @@ mod tests {
                         fresh_login: false,
                         subscription: None,
                         billing: None,
+                        usage_id: None,
                         limits: Ok(Usage::default()),
                     })
                 }
@@ -2862,6 +2876,7 @@ mod tests {
                     fresh_login: false,
                     subscription: None,
                     billing: None,
+                    usage_id: None,
                     limits: Ok(Usage::default()),
                 })
             },

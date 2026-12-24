@@ -41,6 +41,7 @@
           <Button Name="statsLimitsTab" Text="@stats_limits" OnClicked="stats-limits"/>
           <Button Name="statsPlansTab" Text="@stats_plans" OnClicked="stats-plans"/>
           <Button Name="statsExpensesTab" Text="@stats_expenses" OnClicked="stats-expenses"/>
+          <Button Name="statsTokensTab" Text="@stats_tokens" OnClicked="stats-tokens"/>
           <Label Slot.Fill="1"/>
           <HBox Name="statsPeriods" Spacing="7">
             <Button Name="statsDay" Text="@stats_day" OnClicked="stats-day"/>
@@ -129,6 +130,42 @@
                 <Custom Name="expenseRows" Height="70" AccessibleName="@expense_ledger"/>
               </VBox>
             </Border>
+          </VBox>
+        </ScrollBox>
+        <ScrollBox Name="tokenStatsBody" Slot.Fill="1">
+          <VBox Spacing="10">
+            <HBox Spacing="8">
+              <Label Name="tokenScanNote" FontSize="11" TextColor="#A4B5AA" Slot.Fill="1" Wrap="true" Slot.VAlign="Center"/>
+              <Button Name="tokenRefresh" Text="@token_refresh" OnClicked="token-refresh"/>
+            </HBox>
+            <Custom Name="tokenSummary" Height="83" AccessibleName="@stats_tokens"/>
+            <HBox Spacing="10">
+              <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,9" Slot.Fill="1.4">
+                <VBox Spacing="5">
+                  <Label Text="@token_mix" FontSize="16"/>
+                  <Custom Name="tokenModels" Height="144" AccessibleName="@token_mix"/>
+                </VBox>
+              </Border>
+              <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,9" Slot.Fill="1">
+                <VBox Spacing="5">
+                  <Label Text="@token_value" FontSize="16"/>
+                  <Custom Name="tokenValue" Height="144" AccessibleName="@token_value"/>
+                </VBox>
+              </Border>
+            </HBox>
+            <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,10">
+              <VBox Spacing="4">
+                <Label Text="@token_breakdown" FontSize="16"/>
+                <Custom Name="tokenRows" Height="70" AccessibleName="@token_breakdown"/>
+              </VBox>
+            </Border>
+            <Border Background="#101914" BorderColor="#2B4438" BorderWidth="1" CornerRadius="12" Padding="13,10">
+              <VBox Spacing="4">
+                <Label Text="@token_accounts" FontSize="16"/>
+                <Custom Name="tokenAccounts" Height="70" AccessibleName="@token_accounts"/>
+              </VBox>
+            </Border>
+            <Label Name="tokenFootnote" TextColor="#A4B5AA" FontSize="11" Wrap="true"/>
           </VBox>
         </ScrollBox>
       </VBox>

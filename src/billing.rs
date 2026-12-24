@@ -46,11 +46,30 @@ pub fn read(auth: &Value, plan: Option<Plan>) -> Option<Billing> {
     {
         return None;
     }
-    let account = workspace_id(bearer)?;
+    let claims = auth_claims(bearer)?;
+    let account = claim_id(&claims, "chatgpt_account_id")?;
+    let account = account.to_owned();
     from_reply(&request(bearer, &account)?, &account, plan)
 }
 
-fn workspace_id(bearer: &str) -> Option<String> {
+pub fn usage_id(auth: &Value) -> Option<String> {
+    if !matches!(
+        auth["authMethod"].as_str(),
+        Some("chatgpt" | "chatgptAuthTokens")
+    ) {
+        return None;
+    }
+    let claims = auth_claims(auth["authToken"].as_str()?)?;
+    crate::token_usage::identity(
+        claim_id(&claims, "chatgpt_account_id")?,
+        claim_id(&claims, "chatgpt_user_id")?,
+    )
+}
+
+fn auth_claims(bearer: &str) -> Option<Value> {
+    if bearer.len() > 32 * 1024 {
+        return None;
+    }
     let mut parts = bearer.split('.');
     parts.next()?;
     let payload = parts.next()?;
@@ -74,9 +93,13 @@ fn workspace_id(bearer: &str) -> Option<String> {
         .then(|| serde_json::from_slice::<Value>(&bytes[..size as usize]).ok())
         .flatten();
     bytes.fill(0);
-    let id = claims?["https://api.openai.com/auth"]["chatgpt_account_id"]
-        .as_str()?
-        .to_owned();
+    claims?
+        .as_object_mut()?
+        .remove("https://api.openai.com/auth")
+}
+
+fn claim_id<'a>(claims: &'a Value, key: &str) -> Option<&'a str> {
+    let id = claims[key].as_str()?;
     (!id.is_empty()
         && id.len() <= 100
         && id

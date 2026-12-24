@@ -5,6 +5,12 @@ stats_title,Statistics,Статистика
 stats_limits,Quota,Лимиты
 stats_plans,Subscriptions,Подписки
 stats_expenses,Expenses,Расходы
+stats_tokens,Tokens,Токены
+token_refresh,Refresh,Обновить
+token_mix,Token mix by model,Токены по моделям
+token_value,Value against API,Выгода относительно API
+token_breakdown,Models and reasoning effort,Модели и effort
+token_accounts,Account value,Выгода по аккаунтам
 expense_months,Purchases by month · USD,Покупки по месяцам · USD
 expense_mix,Spending by currency,Расходы по валютам
 expense_ledger,Purchase ledger,Журнал покупок
