@@ -189,7 +189,7 @@ enum Event {
     PingFinished(String),
     PhoneVerificationFinished(String, io::Result<()>),
     PurchaseRate(Pair, Option<Quote>),
-    TokenScan(crate::token_usage::Snapshot),
+    TokenScan,
     Mcp(Value, mpsc::SyncSender<Value>, Instant),
     UpdateChecked(io::Result<Option<update::Release>>),
     UpdateReady(update::Release, io::Result<update::Staged>),
@@ -545,6 +545,7 @@ pub fn run(
         Rwindow_set_icon(root, ICON_RGBA.as_ptr(), ICON_SIDE, ICON_SIDE);
     }
     app.init_settings(prefs_error);
+    app.start_token_monitor();
     match app.create_tray() {
         Ok(()) => app.tray_hidden = start_hidden,
         Err(error) => {
@@ -609,6 +610,7 @@ pub fn run(
     let mut redraw = true;
     loop {
         let visible = !app.tray_hidden && unsafe { IsIconic(hwnd) == 0 };
+        let token_visible = app.sync_token_monitor_visibility(visible);
         let animate = visible && unsafe { Rget_animations_enabled() != 0 };
         if animate && animation == 0 {
             animation = unsafe {
@@ -630,7 +632,7 @@ pub fn run(
             None
         };
         let deadline = next_poll.into_iter().chain(table_clock).min();
-        let timeout = if redraw {
+        let timeout = if redraw || token_visible {
             0.0
         } else {
             deadline.map_or(-1.0, |at| at.saturating_duration_since(now).as_secs_f64())
@@ -662,12 +664,14 @@ pub fn run(
         }
         redraw = !app.tray_hidden
             && !minimized
-            && (changed || poll_due || table_clock.is_some_and(|at| at <= now));
+            && (changed || poll_due || token_visible || table_clock.is_some_and(|at| at <= now));
         if redraw {
+            app.sync_token_monitor_visibility(true);
             app.render();
             next_table = app.table_deadline(model::now(), now);
         }
     }
+    app.stop_token_monitor();
     drop(broker);
     if let Some(job) = app.job.take() {
         job.cancel.request();
@@ -760,7 +764,7 @@ fn run_ping(accounts: &[Account], cancel: &Cancellation, tx: &mpsc::Sender<Event
             .filter(|a| a.eligible())
             .map(Account::key)
             .collect::<Vec<_>>();
-        session::active_limits(&keys).unwrap_or_default()
+        session::active_limits(&keys, true).unwrap_or_default()
     };
     check_accounts(
         accounts,
@@ -1471,7 +1475,10 @@ impl App {
             .map(Account::key)
             .collect();
         self.start(Job::Background, move |_, tx| {
-            post(&tx, Event::Active(session::active_limits(&registered)))
+            post(
+                &tx,
+                Event::Active(session::active_limits(&registered, false)),
+            )
         });
     }
 
@@ -1924,7 +1931,7 @@ impl App {
         match event {
             Event::Action(action) => self.action(action),
             Event::PurchaseRate(pair, rate) => self.purchase_rate_received(pair, rate),
-            Event::TokenScan(snapshot) => self.token_scan_received(snapshot),
+            Event::TokenScan => self.token_scan_received(),
             Event::Progress(message) => {
                 if self.job.as_ref().is_some_and(|job| job.kind == Job::Switch)
                     && let Some(lease) = self.lease.as_mut()
@@ -1975,6 +1982,7 @@ impl App {
             }
             Event::PingFinished(message) => {
                 self.finish();
+                self.request_token_scan();
                 self.refresh_finished_at = Some(model::now());
                 self.next_active = Instant::now() + Duration::from_secs(60);
                 self.status(&message);
@@ -2231,7 +2239,7 @@ impl App {
             Action::PurchaseChanged => self.render_purchase_editor(false),
             Action::PurchaseRateRetry => self.render_purchase_editor(true),
             Action::ExpenseRates => self.fill_expense_rates(),
-            Action::TokenRefresh => self.request_token_scan(true),
+            Action::TokenRefresh => self.request_token_scan(),
             Action::StatsRange(range) => self.stats_range_changed(range),
             Action::Settings => {
                 self.pane(Pane::Settings);

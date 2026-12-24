@@ -9,7 +9,7 @@ Switch ChatGPT Desktop accounts on Windows.
 - Track subscription plans, observed duration, and when an account returns to Free.
 - Disable accounts to skip them in swaps, quota checks, and MCP. GPTSwap also marks deactivated accounts.
 - Track account purchases by currency and see spending in USD.
-- Track local Codex tokens by model and reasoning effort. Compare [API cost](https://developers.openai.com/api/docs/pricing) with account purchase prices.
+- Track local Codex tokens live, even in the tray. See usage by model and reasoning effort and compare [API cost](https://developers.openai.com/api/docs/pricing) with account purchase prices.
 - Verify a phone number in the browser while keeping the current Desktop account.
 - Switch from the tray or automatically when quota is low. Resume Codex tasks after a switch.
 - Import CSV and keep encrypted backups.

@@ -12,6 +12,7 @@ mod session;
 mod store;
 mod subscription;
 mod task_resume;
+mod token_monitor;
 mod token_pricing;
 mod token_usage;
 mod ui;
@@ -83,7 +84,7 @@ fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Re
                 .filter(|a| a.eligible())
                 .map(model::Account::key)
                 .collect();
-            let (active, data) = session::active_limits(&keys)?;
+            let (active, data) = session::active_limits(&keys, false)?;
             let has_limits = data.is_some_and(|check| check.limits.is_ok());
             println!("Active: {}; limits: {}", active.is_some(), has_limits);
             if active.is_some() && !has_limits {
@@ -100,14 +101,14 @@ fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Re
                 .filter(|a| a.eligible())
                 .map(model::Account::key)
                 .collect();
-            let (before, _) = session::active_limits(&[])?;
+            let (before, _) = session::active_limits(&[], false)?;
             let account = accounts
                 .iter()
                 .find(|a| a.eligible() && Some(a.key()) == before)
                 .or_else(|| accounts.iter().find(|a| a.eligible()))
                 .ok_or_else(|| std::io::Error::other("No enabled accounts."))?;
             let result = session::inactive_limits(account, &session::Cancellation::default());
-            let (after, _) = session::active_limits(&keys)?;
+            let (after, _) = session::active_limits(&keys, false)?;
             if before != after {
                 return Err(std::io::Error::other("Desktop identity changed."));
             }

@@ -244,9 +244,6 @@ impl App {
                 },
             )
         };
-        if view == StatsView::Tokens {
-            self.request_token_scan(false);
-        }
     }
 
     pub(super) fn bind_stats(&self) {
@@ -327,9 +324,6 @@ impl App {
     }
 
     pub(super) fn render_stats(&mut self, now: u64) {
-        if self.stats.page == StatsView::Tokens {
-            self.request_token_scan(false);
-        }
         if !self.stats.refresh && self.stats.last_minute == Some(now / 60) {
             return;
         }

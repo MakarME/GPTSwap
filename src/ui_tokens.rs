@@ -4,17 +4,16 @@ use super::{
 use crate::{
     model::Account,
     subscription::Date,
+    token_monitor::Monitor,
     token_pricing,
-    token_usage::{Index, Snapshot, Tokens},
-    ui::{Event, post},
+    token_usage::{Snapshot, Tokens},
+    ui::{Event, Pane, StatsView, post},
 };
 use raven::*;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     ffi::c_void,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 
 const UNCACHED: Color = WEEK;
@@ -23,10 +22,7 @@ const OUTPUT: Color = FIVE;
 
 #[derive(Default)]
 pub(in crate::ui) struct TokenPanel {
-    index: Arc<Mutex<Index>>,
-    snapshot: Option<Snapshot>,
-    pending: bool,
-    refreshed: Option<Instant>,
+    monitor: Option<Monitor>,
     data: Dashboard,
 }
 
@@ -237,46 +233,53 @@ impl Dashboard {
 }
 
 impl App {
-    pub(in crate::ui) fn request_token_scan(&mut self, force: bool) {
-        let mut panel = self.stats.token_view.borrow_mut();
-        if panel.pending
-            || (!force
-                && panel
-                    .refreshed
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(60)))
-        {
-            return;
-        }
-        let Ok(home) = crate::task_resume::home() else {
-            self.label(
-                "tokenScanNote",
-                tr(
-                    "Codex data folder unavailable.",
-                    "Папка данных Codex недоступна.",
-                ),
-            );
-            return;
-        };
-        panel.pending = true;
-        let index = panel.index.clone();
-        drop(panel);
+    pub(in crate::ui) fn start_token_monitor(&self) {
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let snapshot = index
-                .lock()
-                .map(|mut index| index.scan(&home))
-                .unwrap_or_default();
-            post(&tx, Event::TokenScan(snapshot));
-        });
+        self.stats.token_view.borrow_mut().monitor = crate::task_resume::home()
+            .and_then(|home| Monitor::start(home, move || post(&tx, Event::TokenScan)))
+            .ok();
+    }
+
+    pub(in crate::ui) fn stop_token_monitor(&self) {
+        self.stats.token_view.borrow_mut().monitor.take();
+    }
+
+    pub(in crate::ui) fn sync_token_monitor_visibility(&mut self, visible: bool) -> bool {
+        let new_view = self
+            .stats
+            .token_view
+            .borrow()
+            .monitor
+            .as_ref()
+            .is_some_and(|monitor| {
+                monitor.visible(
+                    visible && self.pane == Pane::Stats && self.stats.page == StatsView::Tokens,
+                )
+            });
+        if new_view {
+            self.stats.invalidate();
+        }
+        new_view
+    }
+
+    pub(in crate::ui) fn request_token_scan(&mut self) {
+        let requested = self
+            .stats
+            .token_view
+            .borrow()
+            .monitor
+            .as_ref()
+            .is_some_and(|monitor| {
+                monitor.refresh();
+                true
+            });
+        if !requested {
+            self.start_token_monitor();
+        }
         self.stats.invalidate();
     }
 
-    pub(in crate::ui) fn token_scan_received(&mut self, snapshot: Snapshot) {
-        let mut panel = self.stats.token_view.borrow_mut();
-        panel.snapshot = Some(snapshot);
-        panel.pending = false;
-        panel.refreshed = Some(Instant::now());
-        drop(panel);
+    pub(in crate::ui) fn token_scan_received(&mut self) {
         self.stats.invalidate();
     }
 
@@ -299,16 +302,28 @@ impl App {
     pub(super) fn render_token_stats(&self, accounts: &[&Account]) {
         let mut panel = self.stats.token_view.borrow_mut();
         let all = self.stats.account.is_none();
-        self.enabled("tokenRefresh", !panel.pending);
-        let note = if panel.pending {
+        let (snapshot, pending) = panel
+            .monitor
+            .as_ref()
+            .map(Monitor::latest)
+            .unwrap_or_default();
+        self.enabled("tokenRefresh", !pending);
+        let note = if panel.monitor.is_none() {
+            tr(
+                "Codex journal monitor unavailable.",
+                "Мониторинг журналов Codex недоступен.",
+            )
+            .to_owned()
+        } else if pending {
             tr(
                 "Reading local Codex usage…",
                 "Читаю локальную историю Codex…",
             )
             .to_owned()
-        } else if let Some(snapshot) = &panel.snapshot {
+        } else if let Some(snapshot) = &snapshot {
             format!(
-                "{} {}  ·  {} {}  ·  {} {}",
+                "{}  ·  {} {}  ·  {} {}  ·  {} {}",
+                tr("Live", "В реальном времени"),
                 snapshot.files,
                 tr("local logs", "локальных журналов"),
                 snapshot.unreadable,
@@ -325,7 +340,7 @@ impl App {
         };
         self.label("tokenScanNote", &note);
         panel.data = Dashboard::build(
-            panel.snapshot.as_ref().unwrap_or(&Snapshot::default()),
+            snapshot.as_deref().unwrap_or(&Snapshot::default()),
             accounts,
             &self.accounts,
             all,

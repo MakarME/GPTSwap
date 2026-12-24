@@ -457,7 +457,12 @@ impl Server {
         })
     }
 
-    fn check(&mut self, key: &str, login: Option<Identity>) -> AccountCheck {
+    fn check(
+        &mut self,
+        key: &str,
+        login: Option<Identity>,
+        refresh_identity: bool,
+    ) -> AccountCheck {
         let fresh_login = login.is_some();
         let mut plan = login.and_then(|identity| identity.plan);
         let limits = self
@@ -474,7 +479,9 @@ impl Server {
                     ))
                 })
             });
-        let auth = if !limits.as_ref().is_err_and(is_account_deactivated) && billing::due(key) {
+        let deactivated = limits.as_ref().is_err_and(is_account_deactivated);
+        let billing_due = !deactivated && billing::due(key);
+        let auth = if !deactivated && (billing_due || fresh_login || refresh_identity) {
             self.call(
                 "getAuthStatus",
                 json!({"includeToken": true, "refreshToken": false}),
@@ -485,7 +492,7 @@ impl Server {
         };
         let usage_id = auth.as_ref().and_then(billing::usage_id);
         let billing = auth
-            .filter(|_| plan != Some(Plan::Free))
+            .filter(|_| billing_due && plan != Some(Plan::Free))
             .and_then(|auth| billing::read(&auth, plan));
         AccountCheck {
             fresh_login,
@@ -891,7 +898,10 @@ fn authenticate(
     Ok(identity)
 }
 
-pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Option<AccountCheck>)> {
+pub fn active_limits(
+    registered: &[String],
+    refresh_identity: bool,
+) -> io::Result<(Option<String>, Option<AccountCheck>)> {
     let mut server = Server::start(false)?;
     let email = server.identity()?.email;
     let check = email
@@ -900,7 +910,7 @@ pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Optio
         .map(|key| {
             // Account metadata may be cached in Desktop's credentials. Only record
             // a plan from the live response unless we just authenticated this account.
-            server.check(key, None)
+            server.check(key, None, refresh_identity)
         });
     Ok((email, check))
 }
@@ -910,7 +920,7 @@ pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<A
     let mut server = retry_connection(cancel, || Server::start(true))?;
     let login = authenticate(&mut server, account, cancel, None)?;
     cancel.check()?;
-    Ok(server.check(&account.key(), Some(login)))
+    Ok(server.check(&account.key(), Some(login), false))
 }
 
 pub fn verify_phone(
@@ -956,7 +966,7 @@ pub fn switch(
     };
     cancel.check()?;
     status(tr(CHECKING_LIMITS[0], CHECKING_LIMITS[1]));
-    let check = server.check(&account.key(), login);
+    let check = server.check(&account.key(), login, true);
     if check.limits.as_ref().is_err_and(is_account_deactivated) {
         return Err(io::Error::other(AccountDeactivated));
     }
