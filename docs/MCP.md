@@ -20,4 +20,6 @@ Save the returned `lease_id`. Wait for `ready` before starting work. Release the
 
 If a switch fails, `get_status` can show the component and step in `error_detail`.
 
+`list_accounts` includes the `disabled` flag. Disabled accounts are skipped in selection and refresh until enabled in GPTSwap.
+
 GPTSwap closes its MCP connections during an app update. Reconnect GPTSwap in your client after the restart if needed.

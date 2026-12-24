@@ -15,6 +15,8 @@ pub struct Account {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<AccountAccess>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purchase: Option<crate::purchase::Purchase>,
 }
 
@@ -42,10 +44,20 @@ impl Account {
             .map(|status| status.at)
     }
 
+    pub fn is_disabled(&self) -> bool {
+        self.disabled == Some(true)
+    }
+
+    pub fn eligible(&self) -> bool {
+        !self.is_disabled() && self.deactivated_at().is_none()
+    }
+
     pub fn current_usage(&self) -> Option<&Usage> {
         self.usage.as_ref().filter(|usage| {
-            self.access
-                .is_none_or(|status| !status.deactivated && usage.checked_at >= status.at)
+            !self.is_disabled()
+                && self
+                    .access
+                    .is_none_or(|status| !status.deactivated && usage.checked_at >= status.at)
         })
     }
 
@@ -398,7 +410,7 @@ mod tests {
             usage: Some(usage),
             ..Account::default()
         };
-        let accounts = [
+        let mut accounts = [
             account("current@example.test", limits(100, 100)),
             account("weekly-blocked@example.test", limits(100, 0)),
             account(
@@ -427,6 +439,24 @@ mod tests {
         assert_eq!(best.email, "selected@example.test");
         assert_eq!(remaining, 15);
         assert!(best_for_swap(&accounts[..4], Some("current@example.test"), 100, false).is_none());
+        accounts[5].disabled = Some(true);
+        assert!(!accounts[5].eligible());
+        assert!(accounts[5].usage.is_some());
+        assert_eq!(
+            best_for_swap(&accounts, Some("current@example.test"), 100, false)
+                .unwrap()
+                .0
+                .email,
+            "smaller@example.test"
+        );
+        accounts[5].disabled = Some(false);
+        assert_eq!(
+            best_for_swap(&accounts, Some("current@example.test"), 100, false)
+                .unwrap()
+                .0
+                .email,
+            "selected@example.test"
+        );
     }
 
     #[test]

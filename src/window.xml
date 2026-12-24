@@ -15,6 +15,7 @@
       <VBox Name="accountsPane" Slot.Fill="1" Slot.Padding="20,17,20,17" Spacing="12">
         <HBox Spacing="8">
           <Label Text="@accounts" FontSize="21" Slot.Fill="1" Slot.VAlign="Center"/>
+          <Button Name="toggleAccount" Text="@disable_account" Tooltip="@toggle_account_hint" OnClicked="toggle-account"/>
           <Button Text="@verify_phone" Tooltip="@verify_phone_hint" Name="verifyPhone" OnClicked="verify-phone"/>
           <Button Text="@check_all" Name="pingAll" OnClicked="ping-all"/>
           <Button Text="@add" Name="add" OnClicked="add"/>

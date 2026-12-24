@@ -34,6 +34,8 @@ settings,Settings,Настройки
 check_all,Check all,Пингануть все
 verify_phone,Verify phone,Подтвердить телефон
 verify_phone_hint,Sign in for phone verification in a separate browser session,Войти для подтверждения номера в отдельном сеансе браузера
+disable_account,Disable,Отключить
+toggle_account_hint,Exclude or restore the selected account,Исключить или вернуть выбранный аккаунт в работу
 add,Add,Добавить
 select_account,Select an account,Выберите аккаунт
 check,Check limits,Пингануть

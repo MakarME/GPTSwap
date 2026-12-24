@@ -459,10 +459,12 @@ impl Dashboard {
         }
         let mut available = 0;
         let mut deactivated = 0;
+        let mut disabled = 0;
         let mut totals = [(0_u64, 0_usize); 2];
         let mut rows = Vec::with_capacity(accounts.len());
         for account in accounts {
             deactivated += usize::from(account.deactivated_at().is_some());
+            disabled += usize::from(account.is_disabled());
             let (remaining, expired) =
                 account
                     .current_usage()
@@ -483,7 +485,11 @@ impl Dashboard {
                 }
             }
             rows.push(Row {
-                name: account.name().to_owned(),
+                name: if account.is_disabled() {
+                    local_format!("{} · Disabled", "{} · Отключён", account.name())
+                } else {
+                    account.name().to_owned()
+                },
                 active: active == Some(account.key().as_str()),
                 remaining,
                 expired,
@@ -520,7 +526,14 @@ impl Dashboard {
                 } else {
                     format!("{available} / {}", accounts.len())
                 },
-                detail: if deactivated > 0 {
+                detail: if disabled > 0 && deactivated > 0 {
+                    local_format!(
+                        "Disabled · {disabled} / Deactivated · {deactivated}",
+                        "Отключены · {disabled} / Деактивированы · {deactivated}"
+                    )
+                } else if disabled > 0 {
+                    local_format!("Disabled · {disabled}", "Отключены · {disabled}")
+                } else if deactivated > 0 {
                     local_format!(
                         "Deleted or deactivated · {deactivated}",
                         "Удалены или деактивированы · {deactivated}"

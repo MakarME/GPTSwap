@@ -904,6 +904,7 @@ pub fn active_limits(registered: &[String]) -> io::Result<(Option<String>, Optio
 }
 
 pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<AccountCheck> {
+    require_enabled(account)?;
     let mut server = retry_connection(cancel, || Server::start(true))?;
     let login = authenticate(&mut server, account, cancel, None)?;
     cancel.check()?;
@@ -915,6 +916,7 @@ pub fn verify_phone(
     cancel: &Cancellation,
     status: &dyn Fn(&str),
 ) -> io::Result<()> {
+    require_enabled(account)?;
     // OpenAI completes the callback in this temporary server's memory only.
     let mut server = retry_connection(cancel, || Server::start(true))?;
     authenticate(&mut server, account, cancel, Some(status))?;
@@ -930,6 +932,7 @@ pub fn switch(
     status: &dyn Fn(&str),
     save: &dyn Fn(AccountCheck),
 ) -> io::Result<SwitchOutcome> {
+    require_enabled(account)?;
     cancel.check()?;
     let quota_since = retry_quota_chats
         .then(|| crate::model::now().saturating_sub(task_resume::RECENT_QUOTA_SECONDS));
@@ -1023,6 +1026,16 @@ pub fn switch(
         Err(_) => Some(ChatContinuation::Unavailable),
     };
     Ok(SwitchOutcome { checked, reopened })
+}
+
+fn require_enabled(account: &Account) -> io::Result<()> {
+    if account.is_disabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr("Account is disabled.", "Аккаунт отключён."),
+        ));
+    }
+    Ok(())
 }
 
 pub struct SwitchOutcome {

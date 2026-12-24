@@ -460,6 +460,7 @@ pub fn merge(target: &mut Vec<Account>, accounts: Vec<Account>) {
                 account.thread = std::mem::take(&mut old.thread);
             }
             account.purchase = account.purchase.or_else(|| old.purchase.take());
+            account.disabled = account.disabled.or(old.disabled);
             if old.access.map(|status| status.at) >= account.access.map(|status| status.at) {
                 account.access = old.access;
             }
@@ -547,6 +548,22 @@ mod tests {
         let mut restored: Vec<Account> = serde_json::from_slice(&stored).unwrap();
         merge(&mut restored, parse_csv(csv).unwrap());
         assert_eq!(restored[0].deactivated_at(), Some(120));
+    }
+
+    #[test]
+    fn disabled_account_survives_storage_and_csv_reimport() {
+        let csv = "one@example.test;password;";
+        let mut accounts = parse_csv(csv).unwrap();
+        assert!(!accounts[0].is_disabled());
+        accounts[0].disabled = Some(true);
+        let stored = serde_json::to_vec(&accounts).unwrap();
+        let mut restored: Vec<Account> = serde_json::from_slice(&stored).unwrap();
+        merge(&mut restored, parse_csv(csv).unwrap());
+        assert!(restored[0].is_disabled());
+        let mut enabled = parse_csv(csv).unwrap();
+        enabled[0].disabled = Some(false);
+        merge(&mut restored, enabled);
+        assert!(!restored[0].is_disabled());
     }
 
     #[test]

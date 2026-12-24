@@ -49,6 +49,7 @@ struct CellRow {
     values: [CString; 6],
     active: bool,
     deactivated: bool,
+    disabled: bool,
 }
 type TableRows = RefCell<Vec<CellRow>>;
 
@@ -111,6 +112,8 @@ enum Action {
     ReleaseMcpLease,
     Ping(bool),
     VerifyPhone,
+    ToggleAccount,
+    SelectionChanged,
     Cancel,
 }
 
@@ -443,6 +446,7 @@ pub fn run(
         ("ping", || Action::Ping(false)),
         ("ping-all", || Action::Ping(true)),
         ("verify-phone", || Action::VerifyPhone),
+        ("toggle-account", || Action::ToggleAccount),
         ("cancel", || Action::Cancel),
     ] {
         let tx = tx.clone();
@@ -453,6 +457,10 @@ pub fn run(
     unsafe extern "C" fn activate(_: Rid, _: i32, user_data: *mut c_void) {
         let tx = unsafe { &*(user_data.cast::<mpsc::Sender<Event>>()) };
         let _ = tx.send(Event::Action(Action::Switch));
+    }
+    unsafe extern "C" fn selection_changed(_: Rid, _: i32, user_data: *mut c_void) {
+        let tx = unsafe { &*user_data.cast::<mpsc::Sender<Event>>() };
+        post(tx, Event::Action(Action::SelectionChanged));
     }
     unsafe extern "C" fn close_window(_: Rid, data: *mut c_void) -> i32 {
         let tx = unsafe { &*data.cast::<mpsc::Sender<Event>>() };
@@ -472,6 +480,7 @@ pub fn run(
         Rnotification_set_bring_to_front(0);
         Rnotification_set_callback(Some(notification_clicked), events);
         Rtable_set_activated_callback(table, Some(activate), events);
+        Rtable_set_selection_changed_callback(table, Some(selection_changed), events);
         Rtable_set_sort_callback(table, Some(header_sort), events);
         for (index, (name, width)) in account_headers()
             .into_iter()
@@ -726,9 +735,10 @@ unsafe extern "C" fn cell_color(
     let Some(row) = rows.get(row as usize) else {
         return 0;
     };
-    let color = match (row.deactivated, row.active, column) {
-        (true, _, 0 | 5) => (0.97, 0.52, 0.48, 1.0),
-        (false, true, 0) => (0.42, 0.84, 0.57, 1.0),
+    let color = match (row.disabled, row.deactivated, row.active, column) {
+        (true, _, _, _) => (0.56, 0.60, 0.57, 1.0),
+        (false, true, _, 0 | 5) => (0.97, 0.52, 0.48, 1.0),
+        (false, false, true, 0) => (0.42, 0.84, 0.57, 1.0),
         _ => return 0,
     };
     unsafe {
@@ -737,16 +747,16 @@ unsafe extern "C" fn cell_color(
     1
 }
 
-fn run_ping(
-    accounts: &[Account],
-    keys: &[String],
-    cancel: &Cancellation,
-    tx: &mpsc::Sender<Event>,
-) {
+fn run_ping(accounts: &[Account], cancel: &Cancellation, tx: &mpsc::Sender<Event>) {
     let (active, mut active_check) = if cancel.is_cancelled() {
         (None, None)
     } else {
-        session::active_limits(keys).unwrap_or_default()
+        let keys = accounts
+            .iter()
+            .filter(|a| a.eligible())
+            .map(Account::key)
+            .collect::<Vec<_>>();
+        session::active_limits(&keys).unwrap_or_default()
     };
     check_accounts(
         accounts,
@@ -1166,6 +1176,7 @@ impl App {
                 )
             }),
         }
+        accounts.sort_by_key(|account| account.is_disabled());
         let order: Vec<_> = accounts.iter().map(|a| a.key()).collect();
         let reordered = order != self.order;
         let mut cache = self.cells.borrow_mut();
@@ -1176,6 +1187,7 @@ impl App {
             let key = account.key();
             let usage = account.current_usage();
             let deactivated = account.deactivated_at().is_some();
+            let disabled = account.is_disabled();
             let name = if account.name() == account.email {
                 account.email.clone()
             } else {
@@ -1183,7 +1195,9 @@ impl App {
             };
             let active = self.active.as_ref() == Some(&key);
             let note = self.retries.get(&key).map_or("", |r| r.note);
-            let checked = if deactivated {
+            let checked = if disabled {
+                tr("Disabled", "Отключён").to_owned()
+            } else if deactivated {
                 tr("Deactivated", "Деактивирован").to_owned()
             } else if !note.is_empty() {
                 note.to_owned()
@@ -1214,6 +1228,7 @@ impl App {
             if !cache.get(row).is_some_and(|old| {
                 old.active == active
                     && old.deactivated == deactivated
+                    && old.disabled == disabled
                     && old
                         .values
                         .iter()
@@ -1223,6 +1238,7 @@ impl App {
                 let row_data = CellRow {
                     active,
                     deactivated,
+                    disabled,
                     values: cells.map(|s| c(&s)),
                 };
                 if let Some(old) = cache.get_mut(row) {
@@ -1261,18 +1277,37 @@ impl App {
         }
         let busy = self.interactive() || self.update.installing();
         let reserved = self.mcp_reserved();
-        let can_switch = self.selection.as_ref().is_some_and(|key| {
-            self.accounts
-                .iter()
-                .any(|a| a.key() == *key && a.deactivated_at().is_none())
+        let selected = self
+            .selection
+            .as_ref()
+            .and_then(|key| self.accounts.iter().find(|a| a.key() == *key));
+        let can_switch = selected.is_some_and(Account::eligible);
+        let can_check = selected.is_some_and(|a| !a.is_disabled());
+        let disabled = selected.is_some_and(Account::is_disabled);
+        let busy_lease = selected.is_some_and(|a| {
+            self.lease
+                .as_ref()
+                .is_some_and(|lease| lease.key == a.key() && lease.blocks_switch())
         });
+        unsafe {
+            Rbutton_set_text(
+                self.widget("toggleAccount"),
+                c(if disabled {
+                    tr("Enable", "Включить")
+                } else {
+                    tr("Disable", "Отключить")
+                })
+                .as_ptr(),
+            );
+        }
+        self.enabled("toggleAccount", !busy && !busy_lease && selected.is_some());
         self.enabled("switch", !busy && !reserved && can_switch);
-        self.enabled("ping", !busy && self.selection.is_some());
+        self.enabled("ping", !busy && can_check);
         self.enabled(
             "pingAll",
-            !busy && self.accounts.iter().any(|a| a.deactivated_at().is_none()),
+            !busy && self.accounts.iter().any(Account::eligible),
         );
-        self.enabled("verifyPhone", !busy && self.selection.is_some());
+        self.enabled("verifyPhone", !busy && can_check);
         self.enabled("edit", !busy && !reserved && !self.order.is_empty());
         let cancellable = self.queued.is_some()
             || self
@@ -1386,15 +1421,11 @@ impl App {
             return lease;
         }
         let queued_at = self.queued.as_ref().map(|_| self.retry_switch_at);
-        if self.accounts.is_empty() {
+        if self.accounts.iter().all(Account::is_disabled) {
             return queued_at.into_iter().chain(lease).min();
         }
         let mut deadline = queued_at.map_or(self.next_active, |at| at.min(self.next_active));
-        for account in self
-            .accounts
-            .iter()
-            .filter(|a| a.deactivated_at().is_none())
-        {
+        for account in self.accounts.iter().filter(|a| a.eligible()) {
             let key = account.key();
             let next = if self.active.as_ref() == Some(&key) {
                 account
@@ -1432,7 +1463,7 @@ impl App {
         let registered: Vec<_> = self
             .accounts
             .iter()
-            .filter(|a| a.deactivated_at().is_none())
+            .filter(|a| a.eligible())
             .map(Account::key)
             .collect();
         self.start(Job::Background, move |_, tx| {
@@ -1647,6 +1678,16 @@ impl App {
             match request {
                 Request::Switch { key, automatic, .. } => {
                     if let Some(account) = self.accounts.iter().find(|a| a.key() == key).cloned() {
+                        if account.is_disabled() {
+                            self.status(tr("Account is disabled.", "Аккаунт отключён."));
+                            if let Some(lease) =
+                                self.lease.as_mut().filter(|lease| lease.key == key)
+                            {
+                                lease.state = LeaseState::Failed;
+                                lease.error = Some("account_disabled");
+                            }
+                            return;
+                        }
                         if account.deactivated_at().is_some() {
                             self.status(&session::AccountDeactivated.to_string());
                             self.mcp_switch_finished(
@@ -1678,15 +1719,20 @@ impl App {
                     let accounts = self
                         .accounts
                         .iter()
-                        .filter(|a| keys.contains(&a.key()))
+                        .filter(|a| !a.is_disabled() && keys.contains(&a.key()))
                         .cloned()
                         .collect::<Vec<_>>();
                     self.start(Job::Ping, move |cancel, tx| {
-                        run_ping(&accounts, &keys, &cancel, &tx)
+                        run_ping(&accounts, &cancel, &tx)
                     });
                 }
                 Request::VerifyPhone(key) => {
-                    if let Some(account) = self.accounts.iter().find(|a| a.key() == key).cloned() {
+                    if let Some(account) = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.key() == key && !a.is_disabled())
+                        .cloned()
+                    {
                         self.start(Job::VerifyPhone, move |cancel, tx| {
                             let result = session::verify_phone(&account, &cancel, &|message| {
                                 post(&tx, Event::Progress(message.to_owned()));
@@ -1698,7 +1744,7 @@ impl App {
             }
             return;
         }
-        if self.accounts.is_empty() {
+        if self.accounts.iter().all(Account::is_disabled) {
             return;
         }
         if timer >= self.next_active {
@@ -1708,11 +1754,7 @@ impl App {
         if self.queued.is_none() && self.queue_threshold_switch(now) {
             return;
         }
-        for account in self
-            .accounts
-            .iter()
-            .filter(|a| a.deactivated_at().is_none())
-        {
+        for account in self.accounts.iter().filter(|a| a.eligible()) {
             let key = account.key();
             if self.active.as_deref() == Some(&key) {
                 continue;
@@ -1748,6 +1790,13 @@ impl App {
         mut check: AccountCheck,
         background: bool,
     ) -> io::Result<()> {
+        if self
+            .accounts
+            .iter()
+            .any(|a| a.key() == key && a.is_disabled())
+        {
+            return Ok(());
+        }
         if check
             .limits
             .as_ref()
@@ -1959,6 +2008,13 @@ impl App {
             }
             Event::Inactive(key, expired, result) => {
                 self.finish();
+                if self
+                    .accounts
+                    .iter()
+                    .any(|a| a.key() == key && a.is_disabled())
+                {
+                    return;
+                }
                 if result.as_ref().is_err_and(session::is_account_deactivated) {
                     self.record_access(&key, true);
                     return;
@@ -2115,6 +2171,7 @@ impl App {
             | Action::ForceSwitch
             | Action::Ping(_)
             | Action::VerifyPhone
+            | Action::ToggleAccount
                 if self.update.installing() =>
             {
                 self.status(tr("Installing the update…", "Устанавливаю обновление…"));
@@ -2286,6 +2343,8 @@ impl App {
                 self.sort = column;
                 self.descending = descending;
             }
+            Action::SelectionChanged => {}
+            Action::ToggleAccount => self.toggle_selected_account(),
             Action::Add => self.edit(None),
             Action::Edit => {
                 if let Some(key) = self.selected_key() {
@@ -2314,6 +2373,14 @@ impl App {
                     return;
                 }
                 if let Some(key) = self.selected_key() {
+                    if self
+                        .accounts
+                        .iter()
+                        .any(|a| a.key() == key && a.is_disabled())
+                    {
+                        self.status(tr("Account is disabled.", "Аккаунт отключён."));
+                        return;
+                    }
                     if self
                         .accounts
                         .iter()
@@ -2380,12 +2447,19 @@ impl App {
                         .filter(|key| {
                             self.accounts
                                 .iter()
-                                .any(|a| a.key() == **key && a.deactivated_at().is_none())
+                                .any(|a| a.key() == **key && a.eligible())
                         })
                         .cloned()
                         .collect()
                 } else {
-                    self.selected_key().into_iter().collect()
+                    self.selected_key()
+                        .filter(|key| {
+                            self.accounts
+                                .iter()
+                                .any(|a| a.key() == *key && !a.is_disabled())
+                        })
+                        .into_iter()
+                        .collect()
                 };
                 if !keys.is_empty() {
                     self.enqueue(
@@ -2397,6 +2471,10 @@ impl App {
             Action::VerifyPhone => {
                 if !self.interactive()
                     && let Some(key) = self.selected_key()
+                    && self
+                        .accounts
+                        .iter()
+                        .any(|a| a.key() == key && !a.is_disabled())
                 {
                     self.enqueue(
                         Request::VerifyPhone(key),
@@ -2479,6 +2557,56 @@ impl App {
         }
     }
 
+    fn toggle_selected_account(&mut self) {
+        if self.interactive() || self.update.installing() {
+            return;
+        }
+        let Some(key) = self.selected_key() else {
+            return;
+        };
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.key == key && lease.blocks_switch())
+        {
+            self.status(tr(
+                "Release this account's MCP reservation first.",
+                "Сначала снимите бронь MCP этого аккаунта.",
+            ));
+            return;
+        }
+        let mut accounts = self.accounts.clone();
+        let Some(account) = accounts.iter_mut().find(|a| a.key() == key) else {
+            return;
+        };
+        let disabled = !account.is_disabled();
+        account.disabled = Some(disabled);
+        if let Err(error) = store::save(&self.dir, &accounts, true) {
+            self.status(&error.to_string());
+            return;
+        }
+        self.accounts = accounts;
+        self.retries.remove(&key);
+        self.plan_retries.remove(&key);
+        self.stats.invalidate();
+        if disabled && let Some(job) = &self.job {
+            job.cancel.request();
+        }
+        self.next_active = Instant::now();
+        self.status(
+            if disabled && self.active.as_deref() == Some(key.as_str()) {
+                tr(
+                    "Disabled · still signed in to Desktop.",
+                    "Отключён · пока активен в Desktop.",
+                )
+            } else if disabled {
+                tr("Account disabled.", "Аккаунт отключён.")
+            } else {
+                tr("Account enabled.", "Аккаунт включён.")
+            },
+        );
+    }
+
     fn save_editor(&mut self) {
         let purchase = match self.purchase_from_editor() {
             Ok(purchase) => purchase,
@@ -2525,6 +2653,7 @@ impl App {
                 if old.key() == key {
                     account.usage = old.usage.take();
                     account.access = old.access;
+                    account.disabled = old.disabled;
                     account.subscription = std::mem::take(&mut old.subscription);
                 }
                 account.subscription.expected_end = expected;

@@ -572,6 +572,7 @@ pub fn public_account(account: &Account, active: bool, now: u64) -> io::Result<V
         account.label.clone()
     };
     Ok(json!({"account_id":id,"label":label,"active":active,
+        "disabled":account.is_disabled(),
         "deactivated":account.deactivated_at().is_some(),
         "deactivated_at_unix":account.deactivated_at(),
         "available": usage.and_then(|u| u.available(now)).is_some(),
@@ -744,6 +745,15 @@ mod tests {
         for private in ["current@example.test", "sample-secret", "TOTPSECRET"] {
             assert!(!json.contains(private));
         }
+        let mut accounts = accounts;
+        accounts[0].disabled = Some(true);
+        assert!(select(&accounts, &args, None, false, 100)?.is_none());
+        let row = public_account(&accounts[0], true, 100)?;
+        assert_eq!(row["disabled"], true);
+        assert_eq!(row["available"], false);
+        assert_eq!(row["active"], true);
+        accounts[0].disabled = Some(false);
+        assert!(select(&accounts, &args, None, false, 100)?.is_some());
         Ok(())
     }
 

@@ -31,7 +31,7 @@ struct Row {
     duration: String,
     date: String,
     billing: Option<Billing>,
-    deactivated: bool,
+    unavailable: bool,
     status: &'static str,
     tint: Color,
 }
@@ -121,6 +121,7 @@ impl Panel {
         let mut mix = BTreeMap::new();
         let mut active = 0;
         let mut deactivated = 0;
+        let mut disabled = 0;
         let mut past_date = 0;
         let mut losses = 0;
         let mut run = None;
@@ -130,8 +131,11 @@ impl Panel {
             let current = sub.current();
             let plan = current.map(|p| p.plan);
             let blocked = account.deactivated_at().is_some();
+            let paused = account.is_disabled();
             if blocked {
                 deactivated += 1;
+            } else if paused {
+                disabled += 1;
             } else {
                 if let Some(plan) = plan {
                     *mix.entry(plan).or_insert(0) += 1;
@@ -162,6 +166,8 @@ impl Panel {
                     tr("Deleted or deactivated", "Удалён или деактивирован"),
                     CORAL,
                 )
+            } else if paused {
+                (tr("Disabled", "Отключён"), MUTED)
             } else if ended.is_some() {
                 (tr("Ended", "Завершилась"), CORAL)
             } else if sub.is_past_date() {
@@ -194,7 +200,7 @@ impl Panel {
                     |billing| local_time(billing.until),
                 ),
                 billing,
-                deactivated: blocked,
+                unavailable: blocked || paused,
                 duration: observed
                     .map_or_else(|| "—".into(), |(from, to)| observed_duration(to - from)),
                 status,
@@ -207,7 +213,7 @@ impl Panel {
         let cards = if let Some(row) = rows.first().filter(|_| individual) {
             [
                 Card {
-                    title: if row.deactivated {
+                    title: if row.unavailable {
                         tr("Last known plan", "Последний известный тариф")
                     } else {
                         tr("Current plan", "Текущий тариф")
@@ -216,7 +222,7 @@ impl Panel {
                     detail: row.status.into(),
                     fraction: row
                         .plan
-                        .filter(|_| !row.deactivated)
+                        .filter(|_| !row.unavailable)
                         .map(|plan| f32::from(plan.paid())),
                 },
                 Card {
@@ -280,7 +286,7 @@ impl Panel {
                 },
             ]
         };
-        let unchecked = count - deactivated - mix.values().sum::<usize>();
+        let unchecked = count - deactivated - disabled - mix.values().sum::<usize>();
         let palette = [FIVE, WEEK, AMBER, (0.72, 0.64, 0.96)];
         let mix = mix
             .into_iter()
@@ -297,6 +303,11 @@ impl Panel {
                 tr("Deactivated", "Деактивированы"),
                 deactivated,
                 CORAL,
+            )))
+            .chain((disabled > 0).then_some((
+                tr("Disabled", "Отключены"),
+                disabled,
+                (0.45, 0.48, 0.52),
             )))
             .chain((unchecked > 0).then_some((tr("Unchecked", "Не проверены"), unchecked, MUTED)))
             .collect();
@@ -325,6 +336,13 @@ fn detail_hint(account: &Account, now: u64) -> String {
             "Статус «Удалён или деактивирован» обнаружен {}.",
             local_time(at)
         );
+    }
+    if account.is_disabled() {
+        return tr(
+            "Account disabled. Showing the last recorded subscription details.",
+            "Аккаунт отключён. Показаны последние сохранённые данные подписки.",
+        )
+        .into();
     }
     let sub = &account.subscription;
     let Some(current) = sub.current() else {
@@ -570,7 +588,7 @@ mod tests {
             panel
                 .rows
                 .iter()
-                .any(|row| row.deactivated && row.plan == Some(Plan::Plus))
+                .any(|row| row.unavailable && row.plan == Some(Plan::Plus))
         );
     }
 }

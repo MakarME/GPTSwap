@@ -7,6 +7,7 @@ Switch ChatGPT Desktop accounts on Windows.
 - Track 5-hour and weekly limits. Get a tray alert when an account is ready.
 - See quota history by account for 24 hours, 7 days, or 30 days.
 - Track subscription plans, observed duration, and when an account returns to Free.
+- Disable accounts to skip them in swaps, quota checks, and MCP. GPTSwap also marks deactivated accounts.
 - Track account purchases by currency and see spending in USD.
 - Verify a phone number in the browser while keeping the current Desktop account.
 - Switch from the tray or automatically when quota is low. Resume Codex tasks after a switch.

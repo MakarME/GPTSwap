@@ -76,7 +76,11 @@ fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Re
         }
         Some("--check-active") => {
             let (accounts, _) = store::load(&store::directory()?)?;
-            let keys: Vec<_> = accounts.iter().map(model::Account::key).collect();
+            let keys: Vec<_> = accounts
+                .iter()
+                .filter(|a| a.eligible())
+                .map(model::Account::key)
+                .collect();
             let (active, data) = session::active_limits(&keys)?;
             let has_limits = data.is_some_and(|check| check.limits.is_ok());
             println!("Active: {}; limits: {}", active.is_some(), has_limits);
@@ -89,13 +93,17 @@ fn run(args: &[String], startup: Option<update_install::Startup>) -> std::io::Re
         }
         Some("--check-background") => {
             let (accounts, _) = store::load(&store::directory()?)?;
-            let keys: Vec<_> = accounts.iter().map(model::Account::key).collect();
+            let keys: Vec<_> = accounts
+                .iter()
+                .filter(|a| a.eligible())
+                .map(model::Account::key)
+                .collect();
             let (before, _) = session::active_limits(&[])?;
             let account = accounts
                 .iter()
-                .find(|a| Some(a.key()) == before)
-                .or_else(|| accounts.first())
-                .ok_or_else(|| std::io::Error::other("No accounts."))?;
+                .find(|a| a.eligible() && Some(a.key()) == before)
+                .or_else(|| accounts.iter().find(|a| a.eligible()))
+                .ok_or_else(|| std::io::Error::other("No enabled accounts."))?;
             let result = session::inactive_limits(account, &session::Cancellation::default());
             let (after, _) = session::active_limits(&keys)?;
             if before != after {

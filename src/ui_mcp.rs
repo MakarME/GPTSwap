@@ -75,11 +75,16 @@ impl App {
             .iter()
             .filter(|account| account.deactivated_at().is_some())
             .count();
+        let disabled = self
+            .accounts
+            .iter()
+            .filter(|account| account.is_disabled())
+            .count();
         let active_id = accounts
             .iter()
             .find(|account| account["active"] == true)
             .and_then(|account| account["account_id"].as_str());
-        json!({"ok":true,"accounts":accounts,"account_count":accounts.len(),"deactivated_count":deactivated,
+        json!({"ok":true,"accounts":accounts,"account_count":accounts.len(),"deactivated_count":deactivated,"disabled_count":disabled,
             "active_account_id":active_id,"available_count":available,
             "desktop_slots":1,"reserved":self.mcp_reserved(),"selection_policy":if self.prefs.balance_limits {"balanced"}else{"five_hour"}})
     }
@@ -154,12 +159,19 @@ impl App {
         let now = model::now();
         if let Some(account_id) = args.account_id.as_deref()
             && let Ok(Some(account)) = mcp::account_by_id(&self.accounts, account_id)
-            && account.deactivated_at().is_some()
         {
-            return mcp::failure(
-                "account_deactivated",
-                "OpenAI reported that the selected account was deleted or deactivated.",
-            );
+            if account.is_disabled() {
+                return mcp::failure(
+                    "account_disabled",
+                    "The selected account is disabled in GPTSwap.",
+                );
+            }
+            if account.deactivated_at().is_some() {
+                return mcp::failure(
+                    "account_deactivated",
+                    "OpenAI reported that the selected account was deleted or deactivated.",
+                );
+            }
         }
         let selected = if requires_quota {
             mcp::select(
@@ -267,18 +279,28 @@ impl App {
             .accounts
             .iter()
             .filter(|a| {
-                id.map_or_else(
-                    || a.deactivated_at().is_none(),
-                    |id| crypto::account_id(&a.key()).is_ok_and(|value| value == id),
-                )
+                !a.is_disabled()
+                    && id.map_or_else(
+                        || a.eligible(),
+                        |id| crypto::account_id(&a.key()).is_ok_and(|value| value == id),
+                    )
             })
             .map(Account::key)
             .collect::<Vec<_>>();
         if keys.is_empty() {
+            if let Some(id) = id
+                && let Ok(Some(account)) = mcp::account_by_id(&self.accounts, id)
+                && account.is_disabled()
+            {
+                return mcp::failure(
+                    "account_disabled",
+                    "The selected account is disabled in GPTSwap.",
+                );
+            }
             if id.is_none() && !self.accounts.is_empty() {
                 return mcp::failure(
                     "no_accessible_accounts",
-                    "Every saved account was reported deleted or deactivated. Refresh a specific account to recheck it.",
+                    "No enabled, accessible accounts are available to refresh.",
                 );
             }
             return mcp::failure(
@@ -403,6 +425,14 @@ impl App {
         else {
             return;
         };
+        if self
+            .accounts
+            .iter()
+            .any(|a| a.key() == lease.key && a.is_disabled())
+        {
+            fail(lease, "account_disabled");
+            return;
+        }
         if self
             .accounts
             .iter()
