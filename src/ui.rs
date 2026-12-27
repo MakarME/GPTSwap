@@ -94,6 +94,9 @@ enum Action {
     WaitSetting,
     BalanceSetting,
     McpSetting,
+    Diagnostics,
+    ExportLog,
+    ClearLog,
     Language,
     Update,
     Close,
@@ -150,7 +153,7 @@ fn optional_sort_key(value: Option<u64>, descending: bool) -> (bool, u64) {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SwitchSource {
     Manual,
     Tray,
@@ -204,7 +207,7 @@ enum Event {
     UpdateReady(update::Release, io::Result<update::Staged>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     Background,
     Switch,
@@ -442,6 +445,9 @@ pub fn run(
         ("wait-for-tasks", || Action::WaitSetting),
         ("balance-limits", || Action::BalanceSetting),
         ("mcp-setting", || Action::McpSetting),
+        ("diagnostics", || Action::Diagnostics),
+        ("export-log", || Action::ExportLog),
+        ("clear-log", || Action::ClearLog),
         ("language", || Action::Language),
         ("update", || Action::Update),
         ("show-window", || Action::ShowWindow),
@@ -554,6 +560,11 @@ pub fn run(
         Rwindow_set_icon(root, ICON_RGBA.as_ptr(), ICON_SIDE, ICON_SIDE);
     }
     app.init_settings(prefs_error);
+    if app.prefs.diagnostics
+        && let Err(error) = crate::diagnostics::enable(&app.dir)
+    {
+        app.label("settingsStatus", &error.to_string());
+    }
     app.start_token_monitor();
     match app.create_tray() {
         Ok(()) => app.tray_hidden = start_hidden,
@@ -681,6 +692,7 @@ pub fn run(
         job.cancel.request();
         let _ = job.handle.join();
     }
+    crate::diagnostics::disable();
     unsafe {
         if animation != 0 {
             Rtimer_destroy(animation);
@@ -867,6 +879,7 @@ impl App {
         self.set_checked("waitForTasks", self.prefs.wait_for_tasks);
         self.set_checked("balanceLimits", self.prefs.balance_limits);
         self.set_checked("mcpEnabled", self.prefs.mcp_enabled);
+        self.set_checked("diagnostics", self.prefs.diagnostics);
         self.set_checked("autoSwitch", self.prefs.auto_switch);
         self.refresh_language_choices();
         self.render_update();
@@ -1162,6 +1175,15 @@ impl App {
     }
 
     fn render(&mut self) {
+        if self.pane == Pane::Settings && crate::diagnostics::failed() {
+            self.label(
+                "settingsStatus",
+                tr(
+                    "Could not write the diagnostic log.",
+                    "Не удалось записать журнал диагностики.",
+                ),
+            );
+        }
         let now = model::now();
         if self.pane == Pane::Stats {
             self.render_stats(now);
@@ -1389,7 +1411,11 @@ impl App {
         let cancel = Arc::new(Cancellation::default());
         let thread_cancel = cancel.clone();
         let tx = self.tx.clone();
-        let handle = thread::spawn(move || work(thread_cancel, tx));
+        let handle = thread::spawn(move || {
+            crate::diagnostics::record(format_args!("job {kind:?} start"));
+            work(thread_cancel, tx);
+            crate::diagnostics::record(format_args!("job {kind:?} end"));
+        });
         self.job = Some(Running {
             cancel,
             handle,
@@ -1509,6 +1535,7 @@ impl App {
     }
 
     fn start_switch(&mut self, account: Account, source: SwitchSource) {
+        crate::diagnostics::record(format_args!("switch source={source:?}"));
         let automatic = source == SwitchSource::Automatic;
         self.auto_switch.running = automatic;
         let key = account.key();
@@ -2007,6 +2034,9 @@ impl App {
                 let _ = self.record_check(&key, check, false);
             }
             Event::PingResult(key, result) => {
+                if let Err(error) = &result {
+                    crate::diagnostics::error("ping", error);
+                }
                 match result.and_then(|check| self.record_check(&key, check, false)) {
                     Ok(()) => {}
                     Err(error) if session::is_account_deactivated(&error) => {
@@ -2043,6 +2073,9 @@ impl App {
                 self.status(&message);
             }
             Event::PhoneVerificationFinished(key, result) => {
+                if let Err(error) = &result {
+                    crate::diagnostics::error("verify_phone", error);
+                }
                 self.finish();
                 match result {
                     Ok(()) => {
@@ -2128,6 +2161,9 @@ impl App {
                 );
             }
             Event::Switched(key, automatic, result) => {
+                if let Err(error) = &result {
+                    crate::diagnostics::error("switch", error);
+                }
                 self.auto_switch.running = false;
                 self.finish();
                 self.next_active = Instant::now();
@@ -2389,6 +2425,9 @@ impl App {
                     p.balance_limits = enabled
                 })
             }
+            Action::Diagnostics => self.toggle_diagnostics(),
+            Action::ExportLog => self.export_diagnostics(),
+            Action::ClearLog => self.clear_diagnostics(),
             Action::McpSetting => {
                 let was_enabled = self.prefs.mcp_enabled;
                 self.save_task_setting("mcpEnabled", was_enabled, |p, enabled| {
@@ -2428,7 +2467,7 @@ impl App {
             }
             Action::Save => self.save_editor(),
             Action::Import => {
-                if let Some(path) = self.file_dialog(false, false) {
+                if let Some(path) = self.file_dialog(false, false, false) {
                     match store::import_csv(&path).and_then(|accounts| self.import(accounts)) {
                         Ok(count) => {
                             self.pane(Pane::Accounts);
@@ -2771,22 +2810,36 @@ impl App {
         Ok(count)
     }
 
-    fn file_dialog(&self, save: bool, backup: bool) -> Option<PathBuf> {
-        let title = c(if save {
+    fn file_dialog(&self, save: bool, backup: bool, log: bool) -> Option<PathBuf> {
+        let title = c(if log {
+            tr("Save diagnostic log", "Сохранить журнал диагностики")
+        } else if save {
             tr("Save backup", "Сохранить копию")
         } else if backup {
             tr("Open backup", "Открыть резервную копию")
         } else {
             tr("Import CSV", "Импорт CSV")
         });
-        let name = c(if backup {
+        let name = c(if log {
+            tr("Text log", "Текстовый журнал")
+        } else if backup {
             tr("GPTSwap backups", "Копии GPTSwap")
         } else {
             tr("CSV files", "Таблицы CSV")
         });
-        let pattern = c(if backup { "*.gptsbackup" } else { "*.csv" });
-        let filename = c("GPTSwap.gptsbackup");
-        let extension = c("gptsbackup");
+        let pattern = c(if log {
+            "*.log"
+        } else if backup {
+            "*.gptsbackup"
+        } else {
+            "*.csv"
+        });
+        let filename = c(if log {
+            "GPTSwap.log"
+        } else {
+            "GPTSwap.gptsbackup"
+        });
+        let extension = c(if log { "log" } else { "gptsbackup" });
         let filter = RFileFilter {
             name: name.as_ptr(),
             patterns: pattern.as_ptr(),
@@ -2830,7 +2883,7 @@ impl App {
             );
             return;
         }
-        let Some(path) = self.file_dialog(export, true) else {
+        let Some(path) = self.file_dialog(export, true, false) else {
             return;
         };
         let result = if export {

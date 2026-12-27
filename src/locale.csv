@@ -76,6 +76,10 @@ restore,Restore from file,Восстановить из файла
 export,Export,Экспортировать
 language,Language,Язык
 check_updates,Check for updates,Проверить обновления
+diagnostics,Detailed logging,Подробное логирование
+diagnostics_hint,Records sign-in steps and form details. Only the first three characters of long email names are shown. Passwords and codes are omitted.,Записывает этапы входа и признаки формы. Для длинных адресов видны первые три символа. Пароли и коды скрыты.
+export_log,Save log,Сохранить лог
+clear_log,Clear log,Очистить лог
 retry_quota,Resume tasks stopped by a limit,Продолжать задачи после исчерпания лимита
 retry_quota_hint,Applies to chats that hit a usage limit in the last 15 minutes.,"Для чатов, которые упёрлись в лимит за последние 15 минут."
 auto_switch,Auto-switch when either limit falls below,Автосвап если один из лимитов ниже

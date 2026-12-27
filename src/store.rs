@@ -25,6 +25,7 @@ pub struct Preferences {
     pub wait_for_tasks: bool,
     pub balance_limits: bool,
     pub mcp_enabled: bool,
+    pub diagnostics: bool,
 }
 
 impl Default for Preferences {
@@ -40,6 +41,7 @@ impl Default for Preferences {
             wait_for_tasks: false,
             balance_limits: false,
             mcp_enabled: true,
+            diagnostics: false,
         }
     }
 }
@@ -128,7 +130,7 @@ pub fn load(root: &Path) -> io::Result<(Vec<Account>, bool)> {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::other(tr("Enter a file name.", "Укажите имя файла.")))?;

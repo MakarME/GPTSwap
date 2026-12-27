@@ -212,7 +212,7 @@
         <Label Name="editStatus" TextColor="#E88983" Slot.Fill="1"/>
         <HBox Spacing="8"><Label Slot.Fill="1"/><Button Text="@back" OnClicked="accounts"/><Button Text="@save" Style="Primary" OnClicked="save"/></HBox>
       </VBox>
-      <VBox Name="settingsPane" Slot.Fill="1" Slot.Padding="20,16,20,16" Spacing="10">
+      <VBox Name="settingsPane" Slot.Fill="1" Slot.Padding="20,10,20,8" Spacing="5">
         <HBox Spacing="10">
           <Label Text="@settings" FontSize="22" Slot.Fill="1"/>
           <Label Text="@language" Slot.VAlign="Center"/>
@@ -248,8 +248,15 @@
         </HBox>
         <Checkbox Name="retryQuotaChats" Text="@retry_quota" Style="Switch" OnChanged="retry-quota"
                   Tooltip="@retry_quota_hint"/>
-        <Border Background="#1D1E1E" BorderColor="#333635" BorderWidth="1" CornerRadius="9" Padding="15">
-          <VBox Spacing="8">
+        <HBox Spacing="8">
+          <Checkbox Name="diagnostics" Text="@diagnostics" Style="Switch" OnChanged="diagnostics"
+                    Tooltip="@diagnostics_hint" Slot.VAlign="Center"/>
+          <Label Slot.Fill="1"/>
+          <Button Name="clearLog" Text="@clear_log" OnClicked="clear-log"/>
+          <Button Name="exportLog" Text="@export_log" OnClicked="export-log"/>
+        </HBox>
+        <Border Background="#1D1E1E" BorderColor="#333635" BorderWidth="1" CornerRadius="9" Padding="10,7">
+          <VBox Spacing="5">
             <Label Text="@backups" FontSize="16"/>
             <HBox Spacing="8">
               <TextInput Name="backupPassword" Placeholder="@backup_password" Password="true" Slot.Fill="1"/>

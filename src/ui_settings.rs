@@ -17,6 +17,66 @@ impl UpdateState {
 }
 
 impl App {
+    pub(super) fn toggle_diagnostics(&mut self) {
+        let enabled = self.checked("diagnostics");
+        if enabled == self.prefs.diagnostics {
+            return;
+        }
+        let prefs = Preferences {
+            diagnostics: enabled,
+            ..self.prefs
+        };
+        let result = (|| {
+            if enabled {
+                crate::diagnostics::enable(&self.dir)?;
+            }
+            store::save_preferences(&self.dir, prefs)
+        })();
+        if let Err(error) = result {
+            if enabled {
+                crate::diagnostics::disable();
+            }
+            self.set_checked("diagnostics", self.prefs.diagnostics);
+            self.label("settingsStatus", &error.to_string());
+            return;
+        }
+        self.prefs = prefs;
+        if !enabled {
+            crate::diagnostics::disable();
+        }
+        self.label(
+            "settingsStatus",
+            if enabled {
+                tr(
+                    "Logging on. Repeat the failed action and save the log.",
+                    "Логирование включено. Повторите действие с ошибкой и сохраните лог.",
+                )
+            } else {
+                tr(
+                    "Logging off. You can still save or clear the log.",
+                    "Логирование выключено. Лог можно сохранить или очистить.",
+                )
+            },
+        );
+    }
+
+    pub(super) fn export_diagnostics(&self) {
+        let Some(path) = self.file_dialog(true, false, true) else {
+            return;
+        };
+        match crate::diagnostics::export(&self.dir, &path) {
+            Ok(()) => self.label("settingsStatus", tr("Log saved.", "Лог сохранён.")),
+            Err(error) => self.label("settingsStatus", &error.to_string()),
+        }
+    }
+
+    pub(super) fn clear_diagnostics(&self) {
+        match crate::diagnostics::clear(&self.dir) {
+            Ok(()) => self.label("settingsStatus", tr("Log cleared.", "Лог очищен.")),
+            Err(error) => self.label("settingsStatus", &error.to_string()),
+        }
+    }
+
     pub(super) fn reset_threshold_switch(&mut self) {
         if matches!(
             self.queued,

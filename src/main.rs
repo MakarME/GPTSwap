@@ -2,6 +2,7 @@
 
 mod billing;
 mod crypto;
+mod diagnostics;
 mod i18n;
 mod mcp;
 mod mcp_pipe;

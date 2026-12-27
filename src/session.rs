@@ -1,7 +1,7 @@
 use crate::i18n::local_format;
 use crate::i18n::tr;
 use crate::{
-    billing, crypto,
+    billing, crypto, diagnostics as log,
     model::{self, Account, Usage},
     native, store,
     subscription::{Billing, Observation, Plan},
@@ -219,6 +219,7 @@ fn retry_connection<T>(
     cancel.check()?;
     match operation() {
         Err(error) if connection_detail(&error).is_some() => {
+            log::record(format_args!("connection retry"));
             thread::sleep(Duration::from_millis(250));
             cancel.check()?;
             operation()
@@ -303,6 +304,7 @@ impl Wire {
         session: Option<&str>,
         timeout: Duration,
     ) -> io::Result<Value> {
+        let started = Instant::now();
         let id = self.next_id;
         self.next_id += 1;
         let mut message = json!({"id": id, "method": method});
@@ -325,6 +327,12 @@ impl Wire {
                     self.observe(&reply);
                     if reply["id"] == id {
                         if let Some(error) = reply.get("error") {
+                            log::record(format_args!(
+                                "rpc peer={} method={method} error_code={:?} elapsed_ms={}",
+                                self.peer,
+                                error["code"].as_i64(),
+                                started.elapsed().as_millis()
+                            ));
                             if matches!(
                                 method,
                                 "account/login/start" | "account/read" | "account/rateLimits/read"
@@ -336,6 +344,13 @@ impl Wire {
                                 "Request {method} failed.",
                                 "Ошибка запроса {method}."
                             )));
+                        }
+                        if method != "Runtime.evaluate" {
+                            log::record(format_args!(
+                                "rpc peer={} method={method} ok elapsed_ms={}",
+                                self.peer,
+                                started.elapsed().as_millis()
+                            ));
                         }
                         return Ok(reply["result"].clone());
                     }
@@ -352,6 +367,12 @@ impl Wire {
     }
 
     fn connection_error(&self, method: &'static str, error: io::Error) -> io::Error {
+        log::record(format_args!(
+            "rpc peer={} method={method} disconnected kind={:?} os={:?}",
+            self.peer,
+            error.kind(),
+            error.raw_os_error()
+        ));
         let kind = error.kind();
         io::Error::new(
             kind,
@@ -393,6 +414,7 @@ struct Server {
 }
 impl Server {
     fn start(ephemeral: bool) -> io::Result<Self> {
+        log::record(format_args!("codex start isolated={ephemeral}"));
         let mut command = Command::new(native::codex_path()?);
         if ephemeral {
             command.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
@@ -414,10 +436,11 @@ impl Server {
             wire: Some(wire),
             child,
         };
-        server.call(
+        let initialized = server.call(
             "initialize",
             json!({"clientInfo": {"name": "gptswap", "title": "GPTSwap", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
+        log::version("codex", &initialized["userAgent"]);
         server.wire.as_mut().unwrap().notify_initialized()?;
         if ephemeral
             && server
@@ -494,6 +517,13 @@ impl Server {
         let billing = auth
             .filter(|_| billing_due && plan != Some(Plan::Free))
             .and_then(|auth| billing::read(&auth, plan));
+        log::record(format_args!(
+            "account check limits={} plan={} billing={} identity_link={}",
+            limits.is_ok(),
+            plan.is_some(),
+            billing.is_some(),
+            usage_id.is_some()
+        ));
         AccountCheck {
             fresh_login,
             subscription: plan.map(|plan| Observation {
@@ -542,6 +572,7 @@ struct Browser {
 }
 impl Browser {
     fn open(url: &str, can_show_window: bool) -> io::Result<Self> {
+        log::record(format_args!("edge start interactive={can_show_window}"));
         let cache = std::env::temp_dir().join(format!(
             "gptswap-edge-{}-{}",
             std::process::id(),
@@ -572,7 +603,9 @@ impl Browser {
             session: String::new(),
             verification_window: None,
         };
-        browser.browser_call("Browser.getVersion", Value::Null, Duration::from_secs(12))?;
+        let version =
+            browser.browser_call("Browser.getVersion", Value::Null, Duration::from_secs(12))?;
+        log::version("edge", &version["product"]);
         let target_options = if can_show_window {
             json!({"url":"about:blank","newWindow":true,"windowState":"minimized","focus":false})
         } else {
@@ -607,6 +640,7 @@ impl Browser {
     }
 
     fn show_verification_window(&mut self) -> io::Result<()> {
+        log::record(format_args!("show verification window"));
         self.verification_window = Some(
             native::edge_visibility(self.process.pid, true).ok_or_else(|| {
                 io::Error::other(tr(
@@ -641,6 +675,7 @@ impl Browser {
         {
             let wait = if failure.timed_out { 0 } else { 250 };
             failure.edge_exit_code = self.process.exit_code(wait);
+            log::record(format_args!("edge exit_code={:?}", failure.edge_exit_code));
         }
         error
     }
@@ -652,15 +687,20 @@ impl Browser {
     }
 
     fn inspect(&mut self, operation: &str, value: Option<&str>) -> io::Result<Value> {
-        let expression = format!("({LOGIN_SCRIPT})({}, {})", json!(operation), json!(value));
-        Ok(self
-            .call(
-                "Runtime.evaluate",
-                json!({"expression": expression, "returnByValue":true, "awaitPromise":true}),
-            )?
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or_default())
+        let expression = format!(
+            "({LOGIN_SCRIPT})({}, {}, {})",
+            json!(operation),
+            json!(value),
+            log::enabled()
+        );
+        let result = self.call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue":true, "awaitPromise":true}),
+        )?;
+        if result.get("exceptionDetails").is_some() {
+            log::record(format_args!("page script exception"));
+        }
+        Ok(result.pointer("/result/value").cloned().unwrap_or_default())
     }
 }
 impl Drop for Browser {
@@ -760,6 +800,8 @@ fn browser_login(
     let mut attempted = Vec::with_capacity(5);
     let mut deadline = Instant::now() + Duration::from_secs(45);
     let mut progress = Instant::now();
+    let mut last_page = String::new();
+    let mut last_observation = Instant::now();
     while Instant::now() < deadline {
         cancel.check()?;
         if let Some(result) = server.wire.as_mut().unwrap().login_result(id) {
@@ -813,11 +855,27 @@ fn browser_login(
         };
         let window_open = browser.verification_window.is_some();
         let stage = state["stage"].as_str().unwrap_or_default();
+        if log::enabled() {
+            let page = log::page(&state);
+            if page != last_page || last_observation.elapsed() >= Duration::from_secs(5) {
+                log::record(format_args!(
+                    "page {page} window={window_open} elapsed_since_action_ms={}",
+                    progress.elapsed().as_millis()
+                ));
+                last_page = page;
+                last_observation = Instant::now();
+            }
+        }
         if stage == "deactivated" {
             return Err(io::Error::other(AccountDeactivated));
         }
         if stage == "emailCode" && !attempted.iter().any(|s| s == stage) {
+            log::record(format_args!(
+                "email verification prompt_allowed={}",
+                interaction.ask_email.is_some()
+            ));
             interaction.confirm_email()?;
+            log::record(format_args!("email verification accepted"));
             cancel.check()?;
             browser.show_verification_window()?;
             attempted.push(stage.to_owned());
@@ -829,6 +887,10 @@ fn browser_login(
             }
             deadline = Instant::now() + Duration::from_secs(900);
         } else if stage == "phone" && !window_open {
+            log::record(format_args!(
+                "phone verification interactive={}",
+                interaction.report.is_some()
+            ));
             let Some(report) = interaction.report else {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -869,12 +931,20 @@ fn browser_login(
                     continue;
                 }
                 "totp" => {
+                    log::record(format_args!("generating TOTP"));
                     otp = crypto::totp(&account.secret, model::now())?;
                     Some(otp.as_str())
                 }
                 _ => None,
             };
             let action = browser.inspect(stage, value)?;
+            if log::enabled() {
+                log::record(format_args!(
+                    "action {stage} submitted={} {}",
+                    action["acted"] == true,
+                    log::page(&action)
+                ));
+            }
             if action["acted"] == true {
                 attempted.push(stage.to_owned());
                 progress = Instant::now();
@@ -882,6 +952,7 @@ fn browser_login(
                 && !window_open
                 && progress.elapsed() > Duration::from_secs(5)
             {
+                log::record(format_args!("stop form_submit_failed"));
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     tr(
@@ -891,6 +962,10 @@ fn browser_login(
                 ));
             }
         } else if stage == "manual" && !window_open && progress.elapsed() > Duration::from_secs(5) {
+            log::record(format_args!(
+                "stop extra_verification timeout_after_action_ms={}",
+                progress.elapsed().as_millis()
+            ));
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 tr(
@@ -901,6 +976,7 @@ fn browser_login(
         }
         thread::sleep(Duration::from_millis(550));
     }
+    log::record(format_args!("stop login_timeout"));
     Err(io::Error::other(tr(
         "Sign-in timed out.",
         "Время ожидания входа истекло.",
@@ -914,6 +990,7 @@ fn authenticate(
     interaction: Interaction<'_>,
 ) -> io::Result<Identity> {
     cancel.check()?;
+    log::account(account);
     let response = server.call(
         "account/login/start",
         json!({"type":"chatgpt","appBrand":"chatgpt"}),
@@ -926,16 +1003,25 @@ fn authenticate(
     })?;
     let result = match response["authUrl"].as_str().filter(|url| auth_url(url)) {
         Some(url) => browser_login(server, account, id, url, cancel, interaction),
-        None => Err(io::Error::other(tr(
-            "Codex returned an unexpected sign-in address.",
-            "Codex вернул неожиданный адрес входа.",
-        ))),
+        None => {
+            log::record(format_args!("stop invalid_auth_url"));
+            Err(io::Error::other(tr(
+                "Codex returned an unexpected sign-in address.",
+                "Codex вернул неожиданный адрес входа.",
+            )))
+        }
     };
     if let Err(error) = result {
+        log::error("login", &error);
+        log::record(format_args!("cancel pending callback"));
         server.wire.as_mut().unwrap().cancel_login(id);
         return Err(error);
     }
     let identity = server.identity()?;
+    log::record(format_args!(
+        "callback success identity_match={}",
+        identity.email.as_deref() == Some(account.key().as_str())
+    ));
     if identity.email.as_deref() != Some(account.key().as_str()) {
         return Err(io::Error::other(tr(
             "OpenAI signed in to a different account.",
@@ -1009,6 +1095,9 @@ pub fn switch(
         Ok((server, email))
     })?;
     let changed = email.as_deref() != Some(account.key().as_str());
+    log::record(format_args!(
+        "switch login_needed={changed} reopen={reopen_interrupted_chats} retry_quota={retry_quota_chats}"
+    ));
     let login = if changed {
         Some(authenticate(&mut server, account, cancel, interaction)?)
     } else {
@@ -1029,6 +1118,7 @@ pub fn switch(
         Ok(None)
     };
     cancel.commit()?;
+    log::record(format_args!("desktop restart committed"));
     status(tr(
         "Stopping the previous ChatGPT Desktop processes…",
         "Завершаю процессы предыдущего ChatGPT Desktop…",
@@ -1087,6 +1177,7 @@ pub fn switch(
         Ok(_) => None,
         Err(_) => Some(ChatContinuation::Unavailable),
     };
+    log::record(format_args!("desktop restarted limits_checked={checked}"));
     Ok(SwitchOutcome { checked, reopened })
 }
 
