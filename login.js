@@ -51,10 +51,24 @@ async function (operation, value, trace = false) {
         'input[autocomplete="one-time-code"], input[name="otp"], input[name="code"], input[name="email_code"], input[name="email_otp"], input[inputmode="numeric"][maxlength="1"]'
     ));
     const emailRoute = /(?:^|\/)(?:email[-_](?:verification|otp|code|challenge)|verify[-_]email|log-in\/email[-_]code)(?:\/|$)/i.test(path);
-    const emailMessage = /check your (?:email|inbox)|(?:sent|send|emailed) .{0,80}(?:email|inbox|[\w.+-]+@[\w.-]+)|(?:email|e-mail) (?:verification )?code|код .{0,65}(?:почт|письм|пошту|@)|(?:проверьте|перевірте) .{0,30}(?:почту|пошту)/iu.test(copy);
+    // Alternative sign-in buttons can mention the other factor. Use the actual
+    // instructions, excluding links and buttons, to identify the current form.
+    const instructions = buttons.reduce((content, button) => {
+        const caption = text(button).toLowerCase();
+        return caption ? content.replace(caption, " ") : content;
+    }, copy);
+    const emailMessage = /check your (?:email|inbox)|(?:sent|emailed) .{0,80}(?:email|inbox|[\w.+-]+@[\w.-]+)|(?:email|e-mail) (?:verification )?code|код .{0,65}(?:почт|письм|пошту|@)|(?:проверьте|перевірте) .{0,30}(?:почту|пошту)/iu.test(instructions);
     const email = isAuth && one('input[type="email"], input[autocomplete="email"], input[autocomplete="username"], input[name="email"], input[name="username"]');
-    const authApp = otp?.name === "totp" || /authenticator|authentication app|app[- ]generated code|аутентификатор|автентифікатор|приложени[ея] для (?:двухфакторной )?(?:аутентификации|проверки подлинности)/i.test(copy) ||
-        /(?:^|[\/_-])totp(?:[\/_-]|$)/i.test(path);
+    const totpField = otp?.name === "totp";
+    const totpRoute = /(?:^|[\/_-])totp(?:[\/_-]|$)/i.test(path);
+    const emailField = inputs.some(field => field.matches('[name="email_code"], [name="email_otp"]'));
+    const appPattern = /authenticator|authentication app|app[- ]generated code|аутентификатор|автентифікатор|приложени[ея] для (?:двухфакторной )?(?:аутентификации|проверки подлинности)/i;
+    const appMessage = appPattern.test(instructions);
+    const explicitApp = totpField || totpRoute;
+    const explicitEmail = emailRoute || emailField;
+    const conflict = explicitApp && explicitEmail ||
+        !explicitApp && !explicitEmail && appMessage && emailMessage;
+    const authApp = !conflict && (explicitApp || !explicitEmail && appMessage);
     const sms = /(?:^|[\/_-])(?:phone|sms)(?:[\/_-]|$)/i.test(path) ||
         phoneHeading.test(heading) || smsCopy.test(copy) && !authApp;
     const badCode = /incorrect code|invalid (?:verification )?code|expired code|неверный код|недійсний код/i.test(copy);
@@ -78,6 +92,8 @@ async function (operation, value, trace = false) {
         submit: buttons.filter(b => b.type === "submit").length,
         email: !!email, password: !!password, otp: !!otp || emailCode, phone, sms,
         auth_app: authApp, email_route: emailRoute, email_message: emailMessage,
+        totp_field: totpField, totp_route: totpRoute, app_message: appMessage,
+        email_field: emailField, factor_conflict: conflict,
         password_choice: !!passwordChoice, bad_code: badCode, challenge: blocker, cloudflare,
         captcha: /captcha|turnstile/i.test(copy) || !!page.querySelector('iframe[src*="captcha"]'),
         passkey: /passkey|security key|ключ доступа|ключ безопасности/i.test(copy),
@@ -125,11 +141,12 @@ async function (operation, value, trace = false) {
     }
 
     if (blocker) return { stage: "challenge", diagnostics };
-    const emailVerification = emailCode && !authApp && !password && (emailRoute || emailMessage);
+    if (emailCode && conflict) return { stage: "manual", diagnostics, reason: "factor_conflict" };
+    const emailVerification = emailCode && !authApp && !password && (explicitEmail || emailMessage);
     if (emailVerification && (!passwordChoice || operation === "inspectEmailCode")) {
         return { stage: "emailCode", diagnostics };
     }
-    if (badCode) return { stage: "manual", diagnostics, reason: "invalid_code" };
+    if (badCode) return { stage: authApp ? "invalidTotp" : "manual", diagnostics, reason: "invalid_code" };
     if (password && (loginRoute || /(?:^|\/)password(?:\/|$)/i.test(path) ||
         password.autocomplete === "current-password" || /log.?in|sign.?in|password|войти|вход|парол/i.test(heading))) {
         return fill("password", password);

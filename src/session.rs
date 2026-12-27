@@ -869,6 +869,16 @@ fn browser_login(
         if stage == "deactivated" {
             return Err(io::Error::other(AccountDeactivated));
         }
+        if stage == "invalidTotp" && attempted.last().is_some_and(|s| s == "totp") {
+            log::record(format_args!("stop totp_rejected"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                tr(
+                    "OpenAI rejected the 2FA code. Check this account’s 2FA key and sync your PC clock.",
+                    "OpenAI отклонил код 2FA. Проверьте ключ 2FA этого аккаунта и синхронизируйте время на ПК.",
+                ),
+            ));
+        }
         if stage == "emailCode" && !attempted.iter().any(|s| s == stage) {
             log::record(format_args!(
                 "email verification prompt_allowed={}",
@@ -931,8 +941,12 @@ fn browser_login(
                     continue;
                 }
                 "totp" => {
-                    log::record(format_args!("generating TOTP"));
-                    otp = crypto::totp(&account.secret, model::now())?;
+                    let now = model::now();
+                    log::record(format_args!(
+                        "generating TOTP seconds_remaining={}",
+                        30 - now % 30
+                    ));
+                    otp = crypto::totp(&account.secret, now)?;
                     Some(otp.as_str())
                 }
                 _ => None,
@@ -961,7 +975,10 @@ fn browser_login(
                     ),
                 ));
             }
-        } else if stage == "manual" && !window_open && progress.elapsed() > Duration::from_secs(5) {
+        } else if matches!(stage, "manual" | "invalidTotp")
+            && !window_open
+            && progress.elapsed() > Duration::from_secs(5)
+        {
             log::record(format_args!(
                 "stop extra_verification timeout_after_action_ms={}",
                 progress.elapsed().as_millis()
