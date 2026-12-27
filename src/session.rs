@@ -538,7 +538,7 @@ struct Browser {
     process: native::EdgeProcess,
     cache: PathBuf,
     session: String,
-    phone_window: Option<HWND>,
+    verification_window: Option<HWND>,
 }
 impl Browser {
     fn open(url: &str, can_show_window: bool) -> io::Result<Self> {
@@ -570,7 +570,7 @@ impl Browser {
             process,
             cache,
             session: String::new(),
-            phone_window: None,
+            verification_window: None,
         };
         browser.browser_call("Browser.getVersion", Value::Null, Duration::from_secs(12))?;
         let target_options = if can_show_window {
@@ -606,20 +606,20 @@ impl Browser {
         Ok(browser)
     }
 
-    fn show_phone_window(&mut self) -> io::Result<()> {
-        self.phone_window = Some(native::edge_visibility(self.process.pid, true).ok_or_else(
-            || {
+    fn show_verification_window(&mut self) -> io::Result<()> {
+        self.verification_window = Some(
+            native::edge_visibility(self.process.pid, true).ok_or_else(|| {
                 io::Error::other(tr(
-                    "Could not show the phone verification window.",
-                    "Не удалось показать окно ввода телефона.",
+                    "Could not show the verification window.",
+                    "Не удалось показать окно подтверждения.",
                 ))
-            },
-        )?);
+            })?,
+        );
         Ok(())
     }
 
-    fn phone_window_closed(&self) -> bool {
-        self.phone_window
+    fn verification_window_closed(&self) -> bool {
+        self.verification_window
             .is_some_and(|window| !native::edge_window_open(window, self.process.pid))
     }
 
@@ -665,7 +665,7 @@ impl Browser {
 }
 impl Drop for Browser {
     fn drop(&mut self) {
-        let graceful = !self.phone_window_closed()
+        let graceful = !self.verification_window_closed()
             && self.process.exit_code(0).is_none()
             && self
                 .wire
@@ -720,16 +720,43 @@ fn auth_url(url: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Interaction<'a> {
+    pub report: Option<&'a dyn Fn(&str)>,
+    pub ask_email: Option<&'a dyn Fn() -> bool>,
+}
+
+impl Interaction<'_> {
+    fn confirm_email(&self) -> io::Result<()> {
+        let ask = self.ask_email.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                tr(
+                    "OpenAI requires an email code. Switch manually to enter it.",
+                    "OpenAI требует код из письма. Переключитесь вручную, чтобы ввести его.",
+                ),
+            )
+        })?;
+        if !ask() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                tr("Sign-in cancelled.", "Вход отменён."),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn browser_login(
     server: &mut Server,
     account: &Account,
     id: &str,
     url: &str,
     cancel: &Cancellation,
-    report: Option<&dyn Fn(&str)>,
+    interaction: Interaction<'_>,
 ) -> io::Result<()> {
     cancel.check()?;
-    let mut browser = Browser::open(url, report.is_some())?;
+    let mut browser = Browser::open(url, interaction.report.is_some())?;
     let mut attempted = Vec::with_capacity(5);
     let mut deadline = Instant::now() + Duration::from_secs(45);
     let mut progress = Instant::now();
@@ -749,15 +776,23 @@ fn browser_login(
             io::Error::new(
                 io::ErrorKind::Interrupted,
                 tr(
-                    "Phone verification cancelled: the browser window was closed.",
-                    "Подтверждение телефона отменено: окно браузера закрыто.",
+                    "Verification cancelled: the browser window was closed.",
+                    "Подтверждение отменено: окно браузера закрыто.",
                 ),
             )
         };
-        let state = match if browser.phone_window_closed() {
+        let state = match if browser.verification_window_closed() {
             Err(closed())
         } else {
-            browser.inspect("inspect", Some(&account.email))
+            let inspect = if attempted.iter().any(|s| s == "emailCode")
+                || (attempted.iter().any(|s| s == "choosePassword")
+                    && progress.elapsed() > Duration::from_secs(5))
+            {
+                "inspectEmailCode"
+            } else {
+                "inspect"
+            };
+            browser.inspect(inspect, Some(&account.email))
         } {
             Ok(value) => value,
             Err(error) => {
@@ -769,20 +804,32 @@ fn browser_login(
                     }
                     _ => {}
                 }
-                return Err(if browser.phone_window_closed() {
+                return Err(if browser.verification_window_closed() {
                     closed()
                 } else {
                     error
                 });
             }
         };
-        let phone_open = browser.phone_window.is_some();
+        let window_open = browser.verification_window.is_some();
         let stage = state["stage"].as_str().unwrap_or_default();
         if stage == "deactivated" {
             return Err(io::Error::other(AccountDeactivated));
         }
-        if stage == "phone" && !phone_open {
-            let Some(report) = report else {
+        if stage == "emailCode" && !attempted.iter().any(|s| s == stage) {
+            interaction.confirm_email()?;
+            cancel.check()?;
+            browser.show_verification_window()?;
+            attempted.push(stage.to_owned());
+            if let Some(report) = interaction.report {
+                report(tr(
+                    "Enter the email code in the OpenAI window.",
+                    "Введите код из письма в окне OpenAI.",
+                ));
+            }
+            deadline = Instant::now() + Duration::from_secs(900);
+        } else if stage == "phone" && !window_open {
+            let Some(report) = interaction.report else {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     tr(
@@ -791,7 +838,7 @@ fn browser_login(
                     ),
                 ));
             };
-            browser.show_phone_window()?;
+            browser.show_verification_window()?;
             report(tr(PHONE_REQUIRED[0], PHONE_REQUIRED[1]));
             deadline = Instant::now() + Duration::from_secs(900);
         } else if stage == "challenge" {
@@ -832,7 +879,7 @@ fn browser_login(
                 attempted.push(stage.to_owned());
                 progress = Instant::now();
             } else if action["stage"] == "manual"
-                && !phone_open
+                && !window_open
                 && progress.elapsed() > Duration::from_secs(5)
             {
                 return Err(io::Error::new(
@@ -843,7 +890,7 @@ fn browser_login(
                     ),
                 ));
             }
-        } else if stage == "manual" && !phone_open && progress.elapsed() > Duration::from_secs(5) {
+        } else if stage == "manual" && !window_open && progress.elapsed() > Duration::from_secs(5) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 tr(
@@ -864,7 +911,7 @@ fn authenticate(
     server: &mut Server,
     account: &Account,
     cancel: &Cancellation,
-    report: Option<&dyn Fn(&str)>,
+    interaction: Interaction<'_>,
 ) -> io::Result<Identity> {
     cancel.check()?;
     let response = server.call(
@@ -878,7 +925,7 @@ fn authenticate(
         ))
     })?;
     let result = match response["authUrl"].as_str().filter(|url| auth_url(url)) {
-        Some(url) => browser_login(server, account, id, url, cancel, report),
+        Some(url) => browser_login(server, account, id, url, cancel, interaction),
         None => Err(io::Error::other(tr(
             "Codex returned an unexpected sign-in address.",
             "Codex вернул неожиданный адрес входа.",
@@ -918,7 +965,7 @@ pub fn active_limits(
 pub fn inactive_limits(account: &Account, cancel: &Cancellation) -> io::Result<AccountCheck> {
     require_enabled(account)?;
     let mut server = retry_connection(cancel, || Server::start(true))?;
-    let login = authenticate(&mut server, account, cancel, None)?;
+    let login = authenticate(&mut server, account, cancel, Interaction::default())?;
     cancel.check()?;
     Ok(server.check(&account.key(), Some(login), false))
 }
@@ -931,7 +978,15 @@ pub fn verify_phone(
     require_enabled(account)?;
     // OpenAI completes the callback in this temporary server's memory only.
     let mut server = retry_connection(cancel, || Server::start(true))?;
-    authenticate(&mut server, account, cancel, Some(status))?;
+    authenticate(
+        &mut server,
+        account,
+        cancel,
+        Interaction {
+            report: Some(status),
+            ask_email: None,
+        },
+    )?;
     Ok(())
 }
 
@@ -940,7 +995,7 @@ pub fn switch(
     cancel: &Cancellation,
     reopen_interrupted_chats: bool,
     retry_quota_chats: bool,
-    allow_phone: bool,
+    interaction: Interaction<'_>,
     status: &dyn Fn(&str),
     save: &dyn Fn(AccountCheck),
 ) -> io::Result<SwitchOutcome> {
@@ -955,12 +1010,7 @@ pub fn switch(
     })?;
     let changed = email.as_deref() != Some(account.key().as_str());
     let login = if changed {
-        Some(authenticate(
-            &mut server,
-            account,
-            cancel,
-            allow_phone.then_some(status),
-        )?)
+        Some(authenticate(&mut server, account, cancel, interaction)?)
     } else {
         None
     };
@@ -1071,6 +1121,28 @@ mod tests {
     use std::io::{Cursor, ErrorKind};
 
     #[test]
+    fn email_verification_requires_explicit_consent() {
+        let silent = Interaction::default();
+        assert_eq!(
+            silent.confirm_email().unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        let declined = Interaction {
+            report: None,
+            ask_email: Some(&|| false),
+        };
+        assert_eq!(
+            declined.confirm_email().unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
+        let accepted = Interaction {
+            report: None,
+            ask_email: Some(&|| true),
+        };
+        assert!(accepted.confirm_email().is_ok());
+    }
+
+    #[test]
     fn codex_deactivation_is_distinct_from_a_generic_rejection() {
         assert!(deactivation_error(
             &json!({"data":{"error":{"code":"account_deactivated"}}})
@@ -1145,8 +1217,8 @@ mod tests {
         let pid = browser.process.pid;
         let window = native::edge_visibility(pid, false)
             .ok_or_else(|| io::Error::other("No window on the test browser"))?;
-        browser.phone_window = Some(window);
-        assert!(!browser.phone_window_closed());
+        browser.verification_window = Some(window);
+        assert!(!browser.verification_window_closed());
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if process.is_null() {
             return Err(io::Error::last_os_error());
@@ -1156,10 +1228,10 @@ mod tests {
             return Err(io::Error::last_os_error());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !browser.phone_window_closed() && Instant::now() < deadline {
+        while !browser.verification_window_closed() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));
         }
-        assert!(browser.phone_window_closed());
+        assert!(browser.verification_window_closed());
         drop(browser);
         assert_eq!(
             unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },

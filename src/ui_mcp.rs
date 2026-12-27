@@ -257,7 +257,7 @@ impl App {
                 Request::Switch {
                     key,
                     force: false,
-                    automatic: false,
+                    source: super::SwitchSource::Mcp,
                 },
                 tr(
                     "Preparing an MCP switch…",

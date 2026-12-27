@@ -21,7 +21,7 @@ impl App {
         if matches!(
             self.queued,
             Some(Request::Switch {
-                automatic: true,
+                source: SwitchSource::Automatic,
                 ..
             })
         ) {

@@ -44,6 +44,11 @@ async function (operation, value) {
     );
     const password = isAuth && one('input[type="password"][name]:not([autocomplete="new-password"]), input[autocomplete="current-password"]');
     const otp = isAuth && one('input[autocomplete="one-time-code"], input[name="code"], input[name="otp"], input[name="totp"]');
+    const emailCode = isAuth && inputs.some(field => field.matches(
+        'input[autocomplete="one-time-code"], input[name="otp"], input[name="code"], input[name="email_code"], input[name="email_otp"], input[inputmode="numeric"][maxlength="1"]'
+    ));
+    const emailRoute = /(?:^|\/)(?:email[-_](?:verification|otp|code|challenge)|verify[-_]email|log-in\/email[-_]code)(?:\/|$)/i.test(path);
+    const emailMessage = /check your (?:email|inbox)|(?:sent|send|emailed) .{0,80}(?:email|inbox|[\w.+-]+@[\w.-]+)|(?:email|e-mail) (?:verification )?code|код .{0,65}(?:почт|письм|пошту|@)|(?:проверьте|перевірте) .{0,30}(?:почту|пошту)/iu.test(copy);
     const email = isAuth && one('input[type="email"], input[autocomplete="email"], input[autocomplete="username"], input[name="email"], input[name="username"]');
     const authApp = otp?.name === "totp" || /authenticator|authentication app|app[- ]generated code|аутентификатор|автентифікатор|приложени[ея] для (?:двухфакторной )?(?:аутентификации|проверки подлинности)/i.test(copy) ||
         /(?:^|[\/_-])totp(?:[\/_-]|$)/i.test(path);
@@ -78,6 +83,10 @@ async function (operation, value) {
     }
 
     if (blocker) return { stage: "challenge" };
+    const emailVerification = emailCode && !authApp && !password && (emailRoute || emailMessage);
+    if (emailVerification && (!passwordChoice || operation === "inspectEmailCode")) {
+        return { stage: "emailCode" };
+    }
     if (badCode) return { stage: "manual" };
     if (password && (loginRoute || /(?:^|\/)password(?:\/|$)/i.test(path) ||
         password.autocomplete === "current-password" || /log.?in|sign.?in|password|войти|вход|парол/i.test(heading))) {

@@ -150,11 +150,19 @@ fn optional_sort_key(value: Option<u64>, descending: bool) -> (bool, u64) {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchSource {
+    Manual,
+    Tray,
+    Automatic,
+    Mcp,
+}
+
 enum Request {
     Switch {
         key: String,
         force: bool,
-        automatic: bool,
+        source: SwitchSource,
     },
     AutoSwitch {
         force: bool,
@@ -179,6 +187,7 @@ impl Request {
 }
 
 enum Event {
+    EmailAccess(String, mpsc::Sender<bool>),
     Action(Action),
     Progress(String),
     Snapshot(String, AccountCheck),
@@ -595,12 +604,7 @@ pub fn run(
     app.poll();
     crate::update_install::cleanup(startup);
 
-    let mut window = MaybeUninit::<RNativeWindow>::uninit();
-    let hwnd = if unsafe { Rwindow_get_native_handle(root, window.as_mut_ptr()) } != 0 {
-        unsafe { window.assume_init().window as HWND }
-    } else {
-        null_mut()
-    };
+    let hwnd = window_handle(root);
     let liquid = app.widget("liquid");
     let mut animation = 0;
     let now = Instant::now();
@@ -684,6 +688,28 @@ pub fn run(
         Rshutdown();
     }
     Ok(())
+}
+
+fn window_handle(root: Rid) -> HWND {
+    let mut window = MaybeUninit::<RNativeWindow>::uninit();
+    if unsafe { Rwindow_get_native_handle(root, window.as_mut_ptr()) } != 0 {
+        unsafe { window.assume_init().window as HWND }
+    } else {
+        null_mut()
+    }
+}
+
+fn ask_email_access(tx: &mpsc::Sender<Event>, cancel: &Cancellation, email: &str) -> bool {
+    let (reply, answer) = mpsc::channel();
+    post(tx, Event::EmailAccess(email.to_owned(), reply));
+    while !cancel.is_cancelled() {
+        match answer.recv_timeout(Duration::from_millis(200)) {
+            Ok(accepted) => return accepted,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    false
 }
 
 fn post(tx: &mpsc::Sender<Event>, event: Event) {
@@ -1482,7 +1508,8 @@ impl App {
         });
     }
 
-    fn start_switch(&mut self, account: Account, automatic: bool) {
+    fn start_switch(&mut self, account: Account, source: SwitchSource) {
+        let automatic = source == SwitchSource::Automatic;
         self.auto_switch.running = automatic;
         let key = account.key();
         let reopen_interrupted_chats = self.prefs.reopen_interrupted_chats;
@@ -1493,13 +1520,18 @@ impl App {
             account.name()
         ));
         self.start(Job::Switch, move |cancel, tx| {
+            let ask = || ask_email_access(&tx, &cancel, &account.email);
+            let progress = |message: &str| post(&tx, Event::Progress(message.to_owned()));
             let result = session::switch(
                 &account,
                 &cancel,
                 reopen_interrupted_chats,
                 retry_quota_chats,
-                !automatic,
-                &|message| post(&tx, Event::Progress(message.to_owned())),
+                session::Interaction {
+                    report: (!automatic).then_some(&progress),
+                    ask_email: (source == SwitchSource::Manual).then_some(&ask),
+                },
+                &progress,
                 &|usage| post(&tx, Event::Snapshot(key.clone(), usage)),
             );
             post(&tx, Event::Switched(key, automatic, result));
@@ -1551,7 +1583,7 @@ impl App {
                 ),
             );
         }
-        self.start_switch(account, false);
+        self.start_switch(account, SwitchSource::Tray);
     }
 
     fn prepare_queued_switch(&mut self, now: Instant) -> bool {
@@ -1655,7 +1687,7 @@ impl App {
             Request::Switch {
                 key,
                 force: false,
-                automatic: true,
+                source: SwitchSource::Automatic,
             },
             tr("Preparing automatic switch…", "Готовлю автосвап…"),
         );
@@ -1687,7 +1719,7 @@ impl App {
             && let Some(request) = self.queued.take()
         {
             match request {
-                Request::Switch { key, automatic, .. } => {
+                Request::Switch { key, source, .. } => {
                     if let Some(account) = self.accounts.iter().find(|a| a.key() == key).cloned() {
                         if account.is_disabled() {
                             self.status(tr("Account is disabled.", "Аккаунт отключён."));
@@ -1707,14 +1739,16 @@ impl App {
                             );
                             return;
                         }
-                        if automatic && !self.can_auto_switch_to(&account, now) {
+                        if source == SwitchSource::Automatic
+                            && !self.can_auto_switch_to(&account, now)
+                        {
                             self.auto_switch.tried.remove(&key);
                             return;
                         }
                         if let Some(lease) = self.lease.as_mut().filter(|lease| lease.key == key) {
                             lease.state = LeaseState::Switching;
                         }
-                        self.start_switch(account, automatic);
+                        self.start_switch(account, source);
                     } else if let Some(lease) = self.lease.as_mut().filter(|lease| lease.key == key)
                     {
                         lease.state = LeaseState::Failed;
@@ -1929,6 +1963,27 @@ impl App {
 
     fn event(&mut self, event: Event) {
         match event {
+            Event::EmailAccess(email, reply) => {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO,
+                };
+                let message = local_format!(
+                    "OpenAI sent a sign-in code to {email}. Do you have access to this inbox?\n\nChoose Yes to enter the code in the OpenAI window.",
+                    "OpenAI отправил код входа на {email}. У вас есть доступ к этой почте?\n\nНажмите «Да», чтобы ввести код в окне OpenAI."
+                );
+                let message = store::wide(OsStr::new(&message));
+                let title = store::wide(OsStr::new("GPTSwap"));
+                let accepted = self.job.as_ref().is_some_and(|job| job.cancel.can_cancel())
+                    && unsafe {
+                        MessageBoxW(
+                            window_handle(self.root),
+                            message.as_ptr(),
+                            title.as_ptr(),
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                        ) == IDYES
+                    };
+                let _ = reply.send(accepted);
+            }
             Event::Action(action) => self.action(action),
             Event::PurchaseRate(pair, rate) => self.purchase_rate_received(pair, rate),
             Event::TokenScan => self.token_scan_received(),
@@ -2413,7 +2468,7 @@ impl App {
                         Request::Switch {
                             key,
                             force: false,
-                            automatic: false,
+                            source: SwitchSource::Manual,
                         },
                         tr("Preparing to switch…", "Готовлю переключение…"),
                     );
@@ -2510,7 +2565,7 @@ impl App {
                     || matches!(
                         self.queued,
                         Some(Request::Switch {
-                            automatic: true,
+                            source: SwitchSource::Automatic,
                             ..
                         })
                     )
