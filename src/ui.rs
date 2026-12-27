@@ -34,6 +34,8 @@ use windows_sys::Win32::{
 
 #[path = "ui_mcp.rs"]
 mod automation;
+#[path = "ui_email.rs"]
+mod email;
 #[path = "ui_settings.rs"]
 mod settings;
 #[path = "ui_stats.rs"]
@@ -191,6 +193,7 @@ impl Request {
 
 enum Event {
     EmailAccess(String, mpsc::Sender<bool>),
+    EmailAnswer(Rid, bool),
     Action(Action),
     Progress(String),
     Snapshot(String, AccountCheck),
@@ -257,6 +260,7 @@ struct App {
     plan_retries: HashMap<String, Instant>,
     next_plan_job: Instant,
     job: Option<Running>,
+    email_prompt: Option<email::Prompt>,
     queued: Option<Request>,
     retry_switch_at: Instant,
     tx: mpsc::Sender<Event>,
@@ -418,6 +422,7 @@ pub fn run(
         )));
     }
     let (tx, rx) = mpsc::channel();
+    email::bind(&tx);
     for (name, factory) in [
         ("accounts", (|| Action::Accounts) as fn() -> Action),
         ("stats", || Action::Stats),
@@ -535,6 +540,7 @@ pub fn run(
         plan_retries: HashMap::new(),
         next_plan_job: Instant::now() + Duration::from_secs(5 * 60),
         job: None,
+        email_prompt: None,
         queued: None,
         retry_switch_at: Instant::now(),
         tx,
@@ -687,6 +693,7 @@ pub fn run(
         }
     }
     app.stop_token_monitor();
+    app.dismiss_email_prompt();
     drop(broker);
     if let Some(job) = app.job.take() {
         job.cancel.request();
@@ -714,7 +721,8 @@ fn window_handle(root: Rid) -> HWND {
 fn ask_email_access(tx: &mpsc::Sender<Event>, cancel: &Cancellation, email: &str) -> bool {
     let (reply, answer) = mpsc::channel();
     post(tx, Event::EmailAccess(email.to_owned(), reply));
-    while !cancel.is_cancelled() {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !cancel.is_cancelled() && Instant::now() < deadline {
         match answer.recv_timeout(Duration::from_millis(200)) {
             Ok(accepted) => return accepted,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1424,6 +1432,7 @@ impl App {
     }
 
     fn finish(&mut self) {
+        self.dismiss_email_prompt();
         if let Some(job) = self.job.take() {
             let _ = job.handle.join();
         }
@@ -1990,27 +1999,8 @@ impl App {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::EmailAccess(email, reply) => {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO,
-                };
-                let message = local_format!(
-                    "OpenAI sent a sign-in code to {email}. Do you have access to this inbox?\n\nChoose Yes to enter the code in the OpenAI window.",
-                    "OpenAI отправил код входа на {email}. У вас есть доступ к этой почте?\n\nНажмите «Да», чтобы ввести код в окне OpenAI."
-                );
-                let message = store::wide(OsStr::new(&message));
-                let title = store::wide(OsStr::new("GPTSwap"));
-                let accepted = self.job.as_ref().is_some_and(|job| job.cancel.can_cancel())
-                    && unsafe {
-                        MessageBoxW(
-                            window_handle(self.root),
-                            message.as_ptr(),
-                            title.as_ptr(),
-                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                        ) == IDYES
-                    };
-                let _ = reply.send(accepted);
-            }
+            Event::EmailAccess(email, reply) => self.prompt_email_access(&email, reply),
+            Event::EmailAnswer(sender, accepted) => self.answer_email_prompt(sender, accepted),
             Event::Action(action) => self.action(action),
             Event::PurchaseRate(pair, rate) => self.purchase_rate_received(pair, rate),
             Event::TokenScan => self.token_scan_received(),

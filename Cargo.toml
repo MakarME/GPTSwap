@@ -1,6 +1,6 @@
 [package]
 name = "gptswap"
-version = "1.4.9"
+version = "1.4.10"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/MakarME/GPTSwap"
@@ -12,6 +12,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
