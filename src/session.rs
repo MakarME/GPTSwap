@@ -327,6 +327,7 @@ impl Wire {
                     self.observe(&reply);
                     if reply["id"] == id {
                         if let Some(error) = reply.get("error") {
+                            log::rpc_message(self.peer, method, error);
                             log::record(format_args!(
                                 "rpc peer={} method={method} error_code={:?} elapsed_ms={}",
                                 self.peer,
@@ -425,7 +426,9 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+            .inspect_err(|error| log::error("codex spawn", error))?;
+        log::record(format_args!("codex started pid={}", child.id()));
         let wire = Wire::new(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
@@ -472,6 +475,12 @@ impl Server {
             .filter(|t| *t == "chatgpt")
             .and_then(|_| account["email"].as_str())
             .map(str::to_lowercase);
+        log::record(format_args!(
+            "account/read signed_in={} chatgpt={} email_available={}",
+            !account.is_null(),
+            account["type"] == "chatgpt",
+            email.is_some()
+        ));
         Ok(Identity {
             plan: email
                 .as_ref()
@@ -592,6 +601,7 @@ impl Browser {
         let (process, read, write) = match started {
             Ok(started) => started,
             Err(error) => {
+                log::error("edge process startup", &error);
                 let _ = fs::remove_dir(&cache);
                 return Err(error);
             }
@@ -605,6 +615,7 @@ impl Browser {
         };
         let version =
             browser.browser_call("Browser.getVersion", Value::Null, Duration::from_secs(12))?;
+        browser.process.handshake_complete();
         log::version("edge", &version["product"]);
         let target_options = if can_show_window {
             json!({"url":"about:blank","newWindow":true,"windowState":"minimized","focus":false})
@@ -675,6 +686,7 @@ impl Browser {
         {
             let wait = if failure.timed_out { 0 } else { 250 };
             failure.edge_exit_code = self.process.exit_code(wait);
+            self.process.log_state();
             log::record(format_args!("edge exit_code={:?}", failure.edge_exit_code));
         }
         error
@@ -712,6 +724,7 @@ impl Drop for Browser {
                 .send(&json!({"id":0,"method":"Browser.close"}))
                 .is_ok();
         self.process.close(graceful);
+        self.process.log_startup_failure();
         // This path is created exclusively by this Browser instance.
         let _ = fs::remove_dir_all(&self.cache);
     }
@@ -1127,6 +1140,9 @@ pub fn switch(
         return Err(io::Error::other(AccountDeactivated));
     }
     let checked = check.limits.is_ok();
+    if let Err(error) = &check.limits {
+        log::error("switch quota", error);
+    }
     save(check);
     drop(server);
     let tasks = if reopen_interrupted_chats || retry_quota_chats {
@@ -1194,6 +1210,17 @@ pub fn switch(
         Ok(_) => None,
         Err(_) => Some(ChatContinuation::Unavailable),
     };
+    if let Some(ChatContinuation::Checked {
+        opened,
+        queued,
+        started,
+        total,
+    }) = &reopened
+    {
+        log::record(format_args!(
+            "desktop chats total={total} opened={opened} queued={queued} started={started}"
+        ));
+    }
     log::record(format_args!("desktop restarted limits_checked={checked}"));
     Ok(SwitchOutcome { checked, reopened })
 }

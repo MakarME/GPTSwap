@@ -1,4 +1,4 @@
-//! Opt-in support log. Never write RPC payloads, page text, URLs, paths or error messages.
+//! Opt-in support log. Never write RPC payloads, page text or raw external errors.
 use crate::{model::Account, store};
 use serde_json::Value;
 use std::{
@@ -181,6 +181,133 @@ pub fn error(context: &'static str, error: &io::Error) {
     ));
 }
 
+// Only diagnostic messages pass through here, never the full response or its data.
+// Preserve ordinary error text and OS codes, but omit credentials and identifiers.
+fn redact(message: &str) -> String {
+    let mut output = String::new();
+    let mut sensitive = false;
+    let mut path = false;
+    for word in message.split_whitespace() {
+        let clean = word.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ':' | ';' | '.'
+            )
+        });
+        let lower = clean.to_ascii_lowercase();
+        let key = lower
+            .split([':', '='])
+            .next()
+            .unwrap_or_default()
+            .trim_matches(['"', '\'']);
+        let secret = matches!(
+            key,
+            "password"
+                | "passwd"
+                | "secret"
+                | "token"
+                | "access_token"
+                | "refresh_token"
+                | "id_token"
+                | "api_key"
+                | "apikey"
+                | "authorization"
+                | "bearer"
+                | "cookie"
+                | "session"
+                | "email"
+                | "username"
+                | "user"
+                | "account_id"
+                | "code_verifier"
+                | "otp"
+                | "totp"
+                | "key"
+                | "authorization_code"
+                | "auth_token"
+                | "session_id"
+                | "phone"
+                | "accesskey"
+                | "api-key"
+                | "access-token"
+                | "refresh-token"
+                | "sessionid"
+                | "client_secret"
+                | "code"
+        );
+        let location = clean.contains(['\\', '@', '?', '#', '%'])
+            || clean.contains("://")
+            || clean.starts_with('/')
+            || clean.contains('/') && clean != "account/read"
+            || lower.starts_with("www.")
+            || lower.contains("localhost");
+        let diagnostic_code = matches!(
+            clean,
+            "refresh_token_reused"
+                | "refresh_token_expired"
+                | "refresh_token_invalidated"
+                | "invalid_grant"
+                | "invalid_token"
+                | "unauthorized"
+        );
+        let hidden = sensitive && !diagnostic_code
+            || path
+            || location
+            || clean.contains(['=', '{', '}', '<', '>'])
+            || clean.chars().any(|ch| {
+                ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            || clean.len() >= 24
+                && clean.is_ascii()
+                && !clean.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                && !clean.starts_with("RemoteDebuggingAllowed")
+            || clean.starts_with("sk-")
+            || clean.starts_with("eyJ")
+            || clean.len() >= 12
+                && clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && clean.bytes().any(|b| b.is_ascii_digit())
+            || clean.len() >= 6 && clean.bytes().all(|b| b.is_ascii_digit());
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(if hidden { "[redacted]" } else { word });
+        path = (path || location)
+            && !word.ends_with(['"', '\'', ')', ']', ',', ';'])
+            && (path || word.starts_with(['"', '\'']));
+        sensitive = secret && !clean.contains(['=', ':']) || lower == "bearer";
+        if output.len() >= 2048 {
+            output.truncate(output.floor_char_boundary(2048));
+            output.push_str("…");
+            break;
+        }
+    }
+    output
+}
+
+pub fn rpc_message(peer: &'static str, method: &'static str, error: &Value) {
+    if enabled() {
+        let message = error["message"].as_str().map(redact).unwrap_or_default();
+        record(format_args!(
+            "rpc peer={peer} method={method} message={message:?}"
+        ));
+    }
+}
+
+pub fn edge_startup(bytes: &[u8]) {
+    if !enabled() {
+        return;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    if text.trim().is_empty() {
+        record(format_args!("edge startup stderr=empty"));
+    }
+    for line in text.lines().filter(|line| !line.is_empty()).take(32) {
+        record(format_args!("edge startup stderr={:?}", redact(line)));
+    }
+}
+
 pub fn version(component: &'static str, value: &Value) {
     let Some(version) = value
         .as_str()
@@ -350,6 +477,18 @@ pub fn page(state: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_messages_keep_the_cause_without_credentials() {
+        let error = "Failed to refresh access token: refresh_token_reused (HTTP 401)";
+        assert_eq!(redact(error), error);
+        let error = r#"read "C:\Users\Private Name\auth.json" for a@example.test failed: password=private token: private Bearer private https://example.test/?code=private"#;
+        let line = redact(error);
+        assert!(line.contains("failed:"));
+        assert!(!line.to_lowercase().contains("private"));
+        assert!(!line.contains("example.test"));
+        assert!(!line.contains("Name"));
+        assert!(!redact("code 123456").contains("123456"));
+    }
     #[test]
     fn export_includes_both_segments_and_clear_removes_history() -> io::Result<()> {
         let temp =

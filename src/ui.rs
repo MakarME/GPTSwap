@@ -874,6 +874,10 @@ fn check_accounts(
         }
         report(Event::PingResult(key, result));
     }
+    crate::diagnostics::record(format_args!(
+        "ping total={total} succeeded={succeeded} failed={failed} cancelled={}",
+        cancel.is_cancelled()
+    ));
     let message = if succeeded + failed < total {
         local_format!(
             "Check cancelled · updated {succeeded} of {total}",
@@ -2112,10 +2116,16 @@ impl App {
                         self.active = email;
                         self.mcp_verify_account();
                     }
-                    Err(_) => self.next_active = Instant::now() + Duration::from_secs(15),
+                    Err(error) => {
+                        crate::diagnostics::error("active check", &error);
+                        self.next_active = Instant::now() + Duration::from_secs(15);
+                    }
                 }
             }
             Event::Inactive(key, expired, result) => {
+                if let Err(error) = &result {
+                    crate::diagnostics::error("inactive check", error);
+                }
                 self.finish();
                 if self
                     .accounts
@@ -2153,6 +2163,10 @@ impl App {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => (15, ""),
                         Err(_) => (300, tr("Retry later", "Повтор позже")),
                     };
+                crate::diagnostics::record(format_args!(
+                    "inactive check next_retry_seconds={seconds} quota_expired={} plan_available={has_plan}",
+                    expired.iter().any(Option::is_some)
+                ));
                 self.retries.insert(
                     key,
                     Recheck {

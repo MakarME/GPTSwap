@@ -1,3 +1,4 @@
+use crate::diagnostics as log;
 use crate::i18n::local_format;
 use crate::i18n::tr;
 use crate::store::wide;
@@ -8,6 +9,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -25,8 +27,9 @@ use windows_sys::Win32::{
         },
         JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         Pipes::CreatePipe,
@@ -37,8 +40,9 @@ use windows_sys::Win32::{
 };
 use windows_sys::{
     Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+        REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+        RegGetValueW, RegOpenKeyExW, RegSetValueExW,
     },
     core::w,
 };
@@ -233,7 +237,70 @@ impl Drop for Attributes {
 pub struct EdgeProcess {
     process: OwnedHandle,
     job: OwnedHandle,
+    startup_log: Option<StartupLog>,
     pub pid: u32,
+}
+
+// Drain the pipe even after the handshake, so Edge never blocks on a full stderr.
+// Only the first 16 KiB of startup output are retained, in memory, until the handshake.
+struct StartupLog {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+fn capture_startup(mut reader: File) -> io::Result<StartupLog> {
+    let (finished, done) = mpsc::channel();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let buffer = output.clone();
+    thread::Builder::new()
+        .name("gptswap-edge-stderr".into())
+        .spawn(move || {
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if Arc::strong_count(&buffer) > 1 {
+                    let mut bytes = buffer.lock().unwrap();
+                    let remaining = (16usize * 1024).saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+            let _ = finished.send(());
+        })?;
+    Ok(StartupLog {
+        buffer: output,
+        done,
+    })
+}
+
+fn log_edge_policy() {
+    for (scope, hive) in [("machine", HKEY_LOCAL_MACHINE), ("user", HKEY_CURRENT_USER)] {
+        let mut value = 0u32;
+        let mut size = 4u32;
+        let result = unsafe {
+            RegGetValueW(
+                hive,
+                w!("SOFTWARE\\Policies\\Microsoft\\Edge"),
+                w!("RemoteDebuggingAllowed"),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        match result {
+            ERROR_SUCCESS => log::record(format_args!(
+                "edge policy scope={scope} RemoteDebuggingAllowed={value}"
+            )),
+            ERROR_FILE_NOT_FOUND => log::record(format_args!(
+                "edge policy scope={scope} RemoteDebuggingAllowed=unset"
+            )),
+            _ => log::record(format_args!(
+                "edge policy scope={scope} read_error={result}"
+            )),
+        }
+    }
 }
 
 impl EdgeProcess {
@@ -256,8 +323,21 @@ impl EdgeProcess {
 
         let (edge_read, client_write) = pipe()?;
         let (client_read, edge_write) = pipe()?;
-        let handles = [edge_read.as_raw_handle(), edge_write.as_raw_handle()];
-        for handle in handles {
+        let mut handles = vec![edge_read.as_raw_handle(), edge_write.as_raw_handle()];
+        let stderr = if log::enabled() {
+            log_edge_policy();
+            let (read, write) = pipe()?;
+            let null = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("NUL")?;
+            handles.push(write.as_raw_handle());
+            handles.push(null.as_raw_handle());
+            Some((capture_startup(read.into())?, write, null))
+        } else {
+            None
+        };
+        for &handle in &handles {
             ok(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
         }
 
@@ -292,7 +372,7 @@ impl EdgeProcess {
                 0,
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 handles.as_ptr().cast(),
-                std::mem::size_of_val(&handles),
+                std::mem::size_of_val(handles.as_slice()),
                 null_mut(),
                 null_mut(),
             )
@@ -312,6 +392,13 @@ impl EdgeProcess {
         line.push("\" --no-first-run --lang=en-US --accept-lang=en-US,en --no-default-browser-check --disable-background-mode --no-startup-window --remote-debugging-pipe");
         // A compatibility relaunch loses the inherited DevTools pipe handles.
         line.push(" --edge-skip-compat-layer-relaunch");
+        if let Some((_, write, null)) = &stderr {
+            startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = null.as_raw_handle();
+            startup.StartupInfo.hStdOutput = null.as_raw_handle();
+            startup.StartupInfo.hStdError = write.as_raw_handle();
+            line.push(" --enable-logging=stderr --log-level=1");
+        }
         line.push(format!(
             " --remote-debugging-io-pipes={},{}",
             handles[0] as usize, handles[1] as usize
@@ -331,15 +418,63 @@ impl EdgeProcess {
             )
         })?;
         drop(owned(pi.hThread));
+        log::record(format_args!(
+            "edge started pid={} stderr_capture={} devtools=pipe",
+            pi.dwProcessId,
+            stderr.is_some()
+        ));
         Ok((
             Self {
                 process: owned(pi.hProcess),
                 job,
+                startup_log: stderr.map(|(capture, _, _)| capture),
                 pid: pi.dwProcessId,
             },
             client_read.into(),
             client_write.into(),
         ))
+    }
+
+    pub fn handshake_complete(&mut self) {
+        self.startup_log = None;
+    }
+
+    pub fn log_startup_failure(&mut self) {
+        if let Some(capture) = self.startup_log.take() {
+            let complete = capture
+                .done
+                .recv_timeout(Duration::from_millis(250))
+                .is_ok();
+            log::record(format_args!(
+                "edge handshake failed stderr_complete={complete}"
+            ));
+            let bytes = capture.buffer.lock().unwrap();
+            log::edge_startup(&bytes);
+        }
+    }
+
+    pub fn log_state(&self) {
+        if !log::enabled() {
+            return;
+        }
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let result = unsafe {
+            QueryInformationJobObject(
+                self.job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+                null_mut(),
+            )
+        };
+        if result != 0 {
+            log::record(format_args!(
+                "edge job pid={} processes_total={} active={} terminated={}",
+                self.pid, info.TotalProcesses, info.ActiveProcesses, info.TotalTerminatedProcesses
+            ));
+        } else {
+            log::error("edge job query", &io::Error::last_os_error());
+        }
     }
 
     pub fn exit_code(&self, wait_ms: u32) -> Option<u32> {
@@ -734,6 +869,7 @@ fn terminate_verified_process(pid: u32, process: &OwnedHandle) -> io::Result<()>
 }
 
 fn terminate_desktop() -> io::Result<()> {
+    log::record(format_args!("desktop stopping"));
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut processes: Vec<DesktopProcess> = Vec::new();
     let mut quiet_since = None;
@@ -744,6 +880,7 @@ fn terminate_desktop() -> io::Result<()> {
         if current.is_empty() && processes.is_empty() {
             if quiet_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(500)
             {
+                log::record(format_args!("desktop stopped"));
                 return Ok(());
             }
         } else {
@@ -760,7 +897,12 @@ fn terminate_desktop() -> io::Result<()> {
                 }) {
                     continue;
                 }
+                log::record(format_args!(
+                    "desktop terminate pid={} packaged={}",
+                    process.pid, process.packaged
+                ));
                 terminate_verified_process(process.pid, &process.handle).map_err(|error| {
+                    log::error("desktop terminate", &error);
                     io::Error::other(local_format!(
                         "Could not stop the ChatGPT Desktop process (PID {}). {error}",
                         "Не удалось завершить процесс ChatGPT Desktop (PID {}). {error}",
@@ -802,6 +944,11 @@ pub fn reopen_desktop(chat: &str, after_stop: impl FnOnce() -> Option<String>) -
     };
     terminate_desktop()?;
     let preferred = after_stop();
+    log::record(format_args!(
+        "desktop launching preferred_chat={} saved_chat={}",
+        preferred.is_some(),
+        !chat.is_empty()
+    ));
     if !preferred
         .as_deref()
         .is_some_and(|url| open_chat(url).is_ok())
@@ -839,6 +986,10 @@ fn open_target(target: &OsStr) -> io::Result<()> {
         )
     };
     if (result as isize) <= 32 {
+        log::record(format_args!(
+            "desktop ShellExecuteW failed code={}",
+            result as isize
+        ));
         return Err(io::Error::other(tr(
             "Could not open ChatGPT Desktop.",
             "Не удалось открыть ChatGPT Desktop.",
@@ -850,6 +1001,24 @@ fn open_target(target: &OsStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captures_bounded_edge_startup_output_until_eof() -> io::Result<()> {
+        use std::io::Write;
+        let (reader, writer) = pipe()?;
+        let capture = capture_startup(reader.into())?;
+        let mut writer = File::from(writer);
+        writer.write_all(b"Remote debugging is disabled by policy\n")?;
+        writer.write_all(&[b'x'; 32 * 1024])?;
+        drop(writer);
+        capture
+            .done
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        let bytes = capture.buffer.lock().unwrap();
+        assert_eq!(bytes.len(), 16 * 1024);
+        assert!(bytes.starts_with(b"Remote debugging is disabled by policy"));
+        Ok(())
+    }
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
