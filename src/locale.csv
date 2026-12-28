@@ -38,6 +38,8 @@ stats_lowest,Lowest 5-hour balance,Минимум за 5 часов
 settings_tab,⚙  Settings,⚙  Настройки
 settings,Settings,Настройки
 check_all,Check all,Пингануть все
+copy_login,Copy login details,Скопировать данные
+copy_login_hint,Copy one sign-in field for the selected account,Скопировать поле для ручного входа в выбранный аккаунт
 verify_phone,Verify phone,Подтвердить телефон
 verify_phone_hint,Sign in for phone verification in a separate browser session,Войти для подтверждения номера в отдельном сеансе браузера
 disable_account,Disable,Отключить

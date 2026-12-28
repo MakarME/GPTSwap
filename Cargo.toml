@@ -1,6 +1,6 @@
 [package]
 name = "gptswap"
-version = "1.4.10"
+version = "1.4.11"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/MakarME/GPTSwap"
@@ -20,6 +20,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Memory",

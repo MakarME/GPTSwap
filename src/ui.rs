@@ -34,6 +34,8 @@ use windows_sys::Win32::{
 
 #[path = "ui_mcp.rs"]
 mod automation;
+#[path = "ui_copy.rs"]
+mod copy;
 #[path = "ui_email.rs"]
 mod email;
 #[path = "ui_settings.rs"]
@@ -118,6 +120,8 @@ enum Action {
     ReleaseMcpLease,
     Ping(bool),
     VerifyPhone,
+    CopyLogin,
+    CopyField(copy::Field),
     ToggleAccount,
     SelectionChanged,
     Cancel,
@@ -261,6 +265,7 @@ struct App {
     next_plan_job: Instant,
     job: Option<Running>,
     email_prompt: Option<email::Prompt>,
+    copy_menu: Option<copy::Menu>,
     queued: Option<Request>,
     retry_switch_at: Instant,
     tx: mpsc::Sender<Event>,
@@ -470,6 +475,11 @@ pub fn run(
         ("ping", || Action::Ping(false)),
         ("ping-all", || Action::Ping(true)),
         ("verify-phone", || Action::VerifyPhone),
+        ("copy-login", || Action::CopyLogin),
+        ("copy-email", || Action::CopyField(copy::Field::Email)),
+        ("copy-password", || Action::CopyField(copy::Field::Password)),
+        ("copy-totp", || Action::CopyField(copy::Field::Code)),
+        ("copy-totp-key", || Action::CopyField(copy::Field::Key)),
         ("toggle-account", || Action::ToggleAccount),
         ("cancel", || Action::Cancel),
     ] {
@@ -541,6 +551,7 @@ pub fn run(
         next_plan_job: Instant::now() + Duration::from_secs(5 * 60),
         job: None,
         email_prompt: None,
+        copy_menu: None,
         queued: None,
         retry_switch_at: Instant::now(),
         tx,
@@ -1372,6 +1383,7 @@ impl App {
             !busy && self.accounts.iter().any(Account::eligible),
         );
         self.enabled("verifyPhone", !busy && can_check);
+        self.enabled("copyLogin", selected.is_some());
         self.enabled("edit", !busy && !reserved && !self.order.is_empty());
         let cancellable = self.queued.is_some()
             || self
@@ -2448,6 +2460,8 @@ impl App {
                 self.descending = descending;
             }
             Action::SelectionChanged => {}
+            Action::CopyLogin => self.open_copy_menu(),
+            Action::CopyField(field) => self.copy_login_field(field),
             Action::ToggleAccount => self.toggle_selected_account(),
             Action::Add => self.edit(None),
             Action::Edit => {

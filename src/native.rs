@@ -15,6 +15,10 @@ use windows_sys::Win32::{
     Foundation::*,
     Storage::Packaging::Appx::GetPackageFamilyName,
     System::{
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+            SetClipboardData,
+        },
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
@@ -24,6 +28,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         Pipes::CreatePipe,
         RemoteDesktop::ProcessIdToSessionId,
         Threading::*,
@@ -40,6 +45,69 @@ use windows_sys::{
 
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_NAME: *const u16 = w!("GPTSwap");
+
+/// Copies a login field while opting out of Windows clipboard history and sync.
+pub fn copy_login_field(owner: HWND, text: &str) -> io::Result<()> {
+    const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
+
+    struct Memory(HGLOBAL);
+    impl Memory {
+        fn new(data: &[u16]) -> io::Result<Self> {
+            let bytes = std::mem::size_of_val(data);
+            let memory = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) });
+            if memory.0.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let target = unsafe { GlobalLock(memory.0) };
+            if target.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), target.cast(), bytes);
+                GlobalUnlock(memory.0);
+            }
+            Ok(memory)
+        }
+
+        fn publish(mut self, format: u32) -> io::Result<()> {
+            if unsafe { SetClipboardData(format, self.0) }.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            self.0 = null_mut();
+            Ok(())
+        }
+    }
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { GlobalFree(self.0) };
+            }
+        }
+    }
+
+    struct Clipboard;
+    impl Drop for Clipboard {
+        fn drop(&mut self) {
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    let exclude =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    if exclude == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let exclusion = Memory::new(&[0])?;
+    let mut encoded = wide(OsStr::new(text));
+    let data = Memory::new(&encoded);
+    encoded.fill(0);
+    let data = data?;
+    ok(unsafe { OpenClipboard(owner) })?;
+    let _clipboard = Clipboard;
+    ok(unsafe { EmptyClipboard() })?;
+    exclusion.publish(exclude)?;
+    data.publish(UNICODE_TEXT)
+}
 
 pub fn starts_with_windows() -> io::Result<bool> {
     let mut size = 0;
